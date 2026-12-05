@@ -1,0 +1,35 @@
+name: XAUUSD Monitor
+
+on:
+  schedule:
+    - cron: '*/15 * * * 1-5'
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: 'Kirim pesan tes ke Telegram meski tanpa sinyal?'
+        required: false
+        default: 'true'
+        type: boolean
+
+jobs:
+  run-monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil kode dari repository
+        uses: actions/checkout@v4
+
+      - name: Siapkan Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install library
+        run: pip install -r requirements.txt
+
+      - name: Jalankan pemantau XAUUSD
+        env:
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_MODE: ${{ inputs.test_mode || 'false' }}
+        run: python monitor_xau.py
