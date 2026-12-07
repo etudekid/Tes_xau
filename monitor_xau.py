@@ -16,7 +16,7 @@ def get_xau_data() -> pd.DataFrame:
     params = {
         "symbol": SYMBOL,
         "interval": INTERVAL,
-        "outputsize": 100,
+        "outputsize": 500,
         "timezone": "Asia/Jakarta",
         "apikey": API_KEY,
     }
@@ -32,7 +32,10 @@ def get_xau_data() -> pd.DataFrame:
     for col in ["open", "high", "low", "close"]:
         df[col] = df[col].astype(float)
 
-    return df.sort_values("datetime").reset_index(drop=True)
+    df = df.sort_values("datetime").reset_index(drop=True)
+    df = df[df["high"] != df["low"]].reset_index(drop=True)
+    print(f"Candle bersih: {len(df)} | Awal: {df['datetime'].iloc[0]} | Akhir: {df['datetime'].iloc[-1]}")
+    return df
 
 
 def calculate_psar(
