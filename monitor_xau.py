@@ -33,7 +33,12 @@ def get_xau_data() -> pd.DataFrame:
         df[col] = df[col].astype(float)
 
     df = df.sort_values("datetime").reset_index(drop=True)
-    df = df[df["high"] != df["low"]].reset_index(drop=True)
+    is_weekend = (
+        ((df["datetime"].dt.dayofweek == 5) & (df["datetime"].dt.hour >= 5)) |
+        (df["datetime"].dt.dayofweek == 6) |
+        ((df["datetime"].dt.dayofweek == 0) & (df["datetime"].dt.hour < 6))
+    )
+    df = df[~is_weekend & (df["high"] != df["low"])].reset_index(drop=True)
     print(f"Candle bersih: {len(df)} | Awal: {df['datetime'].iloc[0]} | Akhir: {df['datetime'].iloc[-1]}")
     return df
 
