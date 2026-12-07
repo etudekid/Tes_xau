@@ -533,4 +533,64 @@ def send_telegram(message: str):
 
 
 def main():
-    df_m15 = add_indicators(get_xau_data(interval="15min", outputsi
+    df_m15 = add_indicators(get_xau_data(interval="15min", outputsize=500))
+    curr = df_m15.iloc[-1]
+
+    start_str = curr["datetime"].strftime("%d-%m-%Y %H:%M")
+    end_str = (curr["datetime"] + pd.Timedelta(minutes=15)).strftime("%H:%M WIB")
+    candle_time = f"{start_str}–{end_str}"
+
+    result = (
+        detect_squeeze_breakout_signal(df_m15)
+        or detect_ema9_pullback_signal(df_m15)
+        or detect_squeeze_pre_alert(df_m15)
+    )
+
+    sar_status = (
+        "Bullish (Di bawah candle)"
+        if curr["psar"] < curr["close"]
+        else "Bearish (Di atas candle)"
+    )
+
+    if result or TEST_MODE:
+        if result:
+            title, detail, direction = result
+        else:
+            direction = "buy" if curr["close"] >= curr["ema9"] else "sell"
+            arah_label = "BUY" if direction == "buy" else "SELL"
+            title = f"ℹ️ <b>TEST OK — Belum Ada Setup (Simulasi Cek {arah_label})</b>"
+            detail = "Memantau XAUUSD M15 + Verifikasi M5 + Halangan S/R &amp; FVG."
+
+        # Tarik data M5 hanya saat ada sinyal / test mode agar hemat kuota API
+        try:
+            df_m5 = add_indicators(get_xau_data(interval="5min", outputsize=120))
+            ref_price = df_m5.iloc[-1]["close"]
+        except Exception as err:
+            print(f"Warning gagal ambil M5: {err}")
+            df_m5 = None
+            ref_price = curr["close"]
+
+        m5_report = check_m5_cleanliness(df_m5, direction=direction)
+        sr_fvg_report = check_sr_and_fvg_obstacles(df_m15, direction=direction, ref_price=ref_price)
+
+        msg = (
+            f"{title}\n"
+            f"{detail}\n\n"
+            f"{m5_report}\n\n"
+            f"{sr_fvg_report}\n\n"
+            f"Pair: <b>{SYMBOL} ({INTERVAL})</b>\n"
+            f"Close M15: <b>{curr['close']:.2f}</b>\n"
+            f"EMA 9 (Biru): {curr['ema9']:.2f}\n"
+            f"EMA 21 (Kuning): {curr['ema21']:.2f}\n"
+            f"EMA 50 (Ungu): {curr['ema50']:.2f}\n"
+            f"SAR: {curr['psar']:.2f} ({sar_status})\n"
+            f"Candle: {candle_time}"
+        )
+        send_telegram(msg)
+        print(f"Alert sent: {title}")
+    else:
+        print(f"No setup ({candle_time}). Close: {curr['close']:.2f}")
+
+
+if __name__ == "__main__":
+    main()
