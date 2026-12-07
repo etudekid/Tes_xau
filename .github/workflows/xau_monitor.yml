@@ -1,14 +1,12 @@
 name: XAUUSD Monitor
 
 on:
-  schedule:
-    - cron: '2,17,32,47 * * * 1-5'
   workflow_dispatch:
     inputs:
       test_mode:
         description: 'Kirim pesan tes ke Telegram meski tanpa sinyal?'
         required: false
-        default: 'true'
+        default: 'false'
         type: boolean
 
 jobs:
