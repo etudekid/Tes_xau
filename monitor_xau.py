@@ -1,14 +1,15 @@
 import os
-import requests
+from datetime import datetime, timedelta, timezone
+
 import pandas as pd
+import requests
 
 API_KEY = os.environ["TWELVEDATA_API_KEY"]
 BOT_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
-
 SYMBOL = "XAU/USD"
 INTERVAL = "15min"
+TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
 
 
 def get_xau_data() -> pd.DataFrame:
@@ -25,21 +26,34 @@ def get_xau_data() -> pd.DataFrame:
     data = resp.json()
 
     if "values" not in data:
-        raise RuntimeError(f"Failed to fetch market data: {data.get('message', data)}")
+        raise RuntimeError(f"Failed to fetch market data: {data}")
 
     df = pd.DataFrame(data["values"])
     df["datetime"] = pd.to_datetime(df["datetime"])
     for col in ["open", "high", "low", "close"]:
         df[col] = df[col].astype(float)
 
-    df = df.sort_values("datetime").reset_index(drop=True)
+    df = df.drop_duplicates(subset=["datetime"]).sort_values("datetime").reset_index(drop=True)
+
+    # Buang candle akhir pekan (Sabtu >= 05:00 WIB, Minggu, Senin < 06:00 WIB)
     is_weekend = (
-        ((df["datetime"].dt.dayofweek == 5) & (df["datetime"].dt.hour >= 5)) |
-        (df["datetime"].dt.dayofweek == 6) |
-        ((df["datetime"].dt.dayofweek == 0) & (df["datetime"].dt.hour < 6))
+        ((df["datetime"].dt.day_of_week == 5) & (df["datetime"].dt.hour >= 5))
+        | (df["datetime"].dt.day_of_week == 6)
+        | ((df["datetime"].dt.day_of_week == 0) & (df["datetime"].dt.hour < 6))
     )
-    df = df[~is_weekend & (df["high"] != df["low"])].reset_index(drop=True)
-    print(f"Candle bersih: {len(df)} | Awal: {df['datetime'].iloc[0]} | Akhir: {df['datetime'].iloc[-1]}")
+    df = df[~is_weekend].reset_index(drop=True)
+
+    # Ambil hanya candle yang benar-benar sudah resmi tutup berdasarkan jam WIB sekarang
+    now_wib = datetime.now(timezone(timedelta(hours=7))).replace(tzinfo=None)
+    df = df[df["datetime"] + pd.Timedelta(minutes=15) <= now_wib].reset_index(drop=True)
+
+    if len(df) < 55:
+        raise RuntimeError(f"Data candle terlalu sedikit: {len(df)}")
+
+    print(
+        f"Candle tertutup bersih: {len(df)} | Awal: {df['datetime'].iloc[0]} | "
+        f"Terakhir (Tutup): {df['datetime'].iloc[-1]} | WIB sekarang: {now_wib.strftime('%H:%M:%S')}"
+    )
     return df
 
 
@@ -122,22 +136,20 @@ def is_resting_candle(candle: pd.Series, atr: float, trend: str) -> bool:
 
 
 def detect_squeeze_breakout_signal(df: pd.DataFrame):
-    """Strategi Baru: 3 EMA merapat/menyilang lalu ditembus candle impulsif (awal tren baru)."""
-    curr = df.iloc[-2]
-    prev1 = df.iloc[-3]
-    prev2 = df.iloc[-4]
+    """Konfirmasi Awal Tren: 3 EMA merapat lalu ditembus candle impulsif."""
+    curr = df.iloc[-1]
+    prev1 = df.iloc[-2]
+    prev2 = df.iloc[-3]
 
     atr = curr["atr"]
     if pd.isna(atr) or atr == 0:
         return None
 
-    # Cek apakah 3 EMA merapat (squeeze) pada salah satu dari 3 candle terakhir
     spreads = [
         max(c["ema9"], c["ema21"], c["ema50"]) - min(c["ema9"], c["ema21"], c["ema50"])
         for c in [curr, prev1, prev2]
     ]
-    is_squeezed = min(spreads) <= (1.8 * atr)
-    if not is_squeezed:
+    if min(spreads) > (1.8 * atr):
         return None
 
     curr_max_ema = max(curr["ema9"], curr["ema21"], curr["ema50"])
@@ -181,12 +193,51 @@ def detect_squeeze_breakout_signal(df: pd.DataFrame):
     return None
 
 
+def detect_squeeze_pre_alert(df: pd.DataFrame):
+    """Pre-Alert Awal Tren: 3 EMA menyempit rapat sebelum breakout agar siap memantau."""
+    curr = df.iloc[-1]
+    prev1 = df.iloc[-2]
+
+    atr = curr["atr"]
+    if pd.isna(atr) or atr == 0:
+        return None
+
+    curr_max_ema = max(curr["ema9"], curr["ema21"], curr["ema50"])
+    curr_min_ema = min(curr["ema9"], curr["ema21"], curr["ema50"])
+    curr_spread = curr_max_ema - curr_min_ema
+
+    prev1_spread = (
+        max(prev1["ema9"], prev1["ema21"], prev1["ema50"])
+        - min(prev1["ema9"], prev1["ema21"], prev1["ema50"])
+    )
+
+    is_tightening = (curr_spread <= (1.4 * atr) and curr_spread < prev1_spread) or (
+        curr_spread <= (0.9 * atr)
+    )
+    price_near_cluster = (
+        (curr_min_ema - 0.35 * atr) <= curr["close"] <= (curr_max_ema + 0.35 * atr)
+    )
+
+    if is_tightening and price_near_cluster:
+        bias = (
+            "cenderung menguji batas atas"
+            if curr["close"] >= curr["ema9"]
+            else "cenderung menguji batas bawah"
+        )
+        return (
+            "⏳ <b>PRE-ALERT AWAL TREN (3-EMA Merapat)</b>",
+            f"Jarak 3 EMA menyempit (${curr_spread:.2f}), harga {bias}. Siapkan pantauan sebelum breakout!",
+        )
+
+    return None
+
+
 def detect_ema9_pullback_signal(df: pd.DataFrame):
-    """Strategi Lama: Tren sudah jalan, candle istirahat menunggu EMA 9 biru lalu lanjut."""
-    curr = df.iloc[-2]
-    prev1 = df.iloc[-3]
-    prev2 = df.iloc[-4]
-    ref_slope = df.iloc[-5]
+    """Strategi Pullback: Tren sudah jalan, candle istirahat menunggu EMA 9 biru lalu lanjut."""
+    curr = df.iloc[-1]
+    prev1 = df.iloc[-2]
+    prev2 = df.iloc[-3]
+    ref_slope = df.iloc[-4]
 
     atr = curr["atr"]
     if pd.isna(atr) or atr == 0:
@@ -283,14 +334,23 @@ def send_telegram(message: str):
 
 def main():
     df = add_indicators(get_xau_data())
-    curr = df.iloc[-2]
-    candle_time = curr["datetime"].strftime("%d-%m-%Y %H:%M WIB")
+    curr = df.iloc[-1]
 
-    # Cek Strategi Baru (Awal Tren) terlebih dahulu, lalu Strategi Pullback EMA 9
-    result = detect_squeeze_breakout_signal(df) or detect_ema9_pullback_signal(df)
+    start_str = curr["datetime"].strftime("%d-%m-%Y %H:%M")
+    end_str = (curr["datetime"] + pd.Timedelta(minutes=15)).strftime("%H:%M WIB")
+    candle_time = f"{start_str}–{end_str}"
+
+    # Urutan prioritas: Breakout Awal Tren -> Pullback Tren Aktif -> Pre-Alert 3-EMA Merapat
+    result = (
+        detect_squeeze_breakout_signal(df)
+        or detect_ema9_pullback_signal(df)
+        or detect_squeeze_pre_alert(df)
+    )
 
     sar_status = (
-        "Bullish (Di bawah candle)" if curr["psar"] < curr["close"] else "Bearish (Di atas candle)"
+        "Bullish (Di bawah candle)"
+        if curr["psar"] < curr["close"]
+        else "Bearish (Di atas candle)"
     )
 
     if result or TEST_MODE:
@@ -298,7 +358,7 @@ def main():
             title, detail = result
         else:
             title = "ℹ️ <b>TEST CONNECTION OK (Belum Ada Setup)</b>"
-            detail = "Memantau XAUUSD 15m: 3-EMA Squeeze Breakout + Pullback EMA 9."
+            detail = "Memantau XAUUSD 15m: Pre-Alert Squeeze, Awal Tren, & Pullback EMA 9."
 
         msg = (
             f"{title}\n"
