@@ -1,4 +1,8 @@
+import json
 import os
+import random
+import re
+import string
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -6,10 +10,9 @@ import pandas as pd
 import requests
 
 try:
-    from tvDatafeed import Interval, TvDatafeed
+    import websocket
 except Exception:
-    TvDatafeed = None
-    Interval = None
+    websocket = None
 
 API_KEY = os.environ.get("TWELVEDATA_API_KEY", "")
 BOT_TOKEN = os.environ["TELEGRAM_TOKEN"]
@@ -44,38 +47,105 @@ def _drop_weekend_and_unclosed(df: pd.DataFrame, interval: str) -> pd.DataFrame:
     return df
 
 
-def _fetch_tvdatafeed(interval: str, outputsize: int) -> pd.DataFrame:
-    """Tarik data langsung dari TradingView (FOREXCOM:XAUUSD)."""
-    if TvDatafeed is None or Interval is None:
-        raise RuntimeError("Library tvDatafeed belum terpasang.")
+def _tv_pack(func: str, params: list) -> str:
+    payload = json.dumps({"m": func, "p": params}, separators=(",", ":"))
+    return f"~m~{len(payload)}~m~{payload}"
 
-    tv_interval = Interval.in_5_minute if interval == "5min" else Interval.in_15_minute
+
+def _tv_session(prefix: str) -> str:
+    return prefix + "".join(random.choices(string.ascii_lowercase, k=12))
+
+
+def _fetch_tv_direct(interval: str, outputsize: int) -> pd.DataFrame:
+    """Tarik data candle langsung dari WebSocket TradingView (FOREXCOM:XAUUSD)."""
+    if websocket is None:
+        raise RuntimeError("Library websocket-client belum terpasang.")
+
+    tv_tf = "5" if interval == "5min" else "15"
+    tv_symbol = "FOREXCOM:XAUUSD"
     last_err = None
 
     for attempt in range(2):
+        ws = None
         try:
-            tv = TvDatafeed()
-            raw = tv.get_hist(
-                symbol="XAUUSD",
-                exchange="FOREXCOM",
-                interval=tv_interval,
-                n_bars=outputsize,
+            ws = websocket.create_connection(
+                "wss://data.tradingview.com/socket.io/websocket",
+                timeout=15,
+                origin="https://data.tradingview.com",
             )
-            if raw is None or raw.empty:
-                raise RuntimeError("TradingView mengembalikan data kosong.")
+            chart_session = _tv_session("cs_")
+            quote_session = _tv_session("qs_")
+            sym_cfg = json.dumps(
+                {"symbol": tv_symbol, "adjustment": "splits", "session": "regular"},
+                separators=(",", ":"),
+            )
 
-            df = raw.reset_index()
-            df = df.rename(columns={df.columns[0]: "datetime"})
-            df = df[["datetime", "open", "high", "low", "close"]].copy()
+            ws.send(_tv_pack("set_auth_token", ["unauthorized_user_token"]))
+            ws.send(_tv_pack("chart_create_session", [chart_session, ""]))
+            ws.send(_tv_pack("quote_create_session", [quote_session]))
+            ws.send(_tv_pack("quote_set_fields", [quote_session, "lp", "ch", "chp"]))
+            ws.send(_tv_pack("quote_add_symbols", [quote_session, tv_symbol]))
+            ws.send(_tv_pack("quote_fast_symbols", [quote_session, tv_symbol]))
+            ws.send(_tv_pack("resolve_symbol", [chart_session, "symbol_1", f"={sym_cfg}"]))
+            ws.send(_tv_pack("create_series", [chart_session, "s1", "s1", "symbol_1", tv_tf, outputsize]))
 
-            # Konversi dari zona waktu server (UTC di GitHub Actions) ke WIB (UTC+7)
-            local_offset = datetime.now().astimezone().utcoffset() or timedelta(0)
-            shift_to_wib = timedelta(hours=7) - local_offset
-            df["datetime"] = pd.to_datetime(df["datetime"]) + shift_to_wib
+            candles = {}
+            completed = False
+            deadline = time.time() + 15
 
-            for col in ["open", "high", "low", "close"]:
-                df[col] = df[col].astype(float)
+            while time.time() < deadline:
+                chunk = ws.recv()
+                if not chunk:
+                    break
+                if isinstance(chunk, bytes):
+                    chunk = chunk.decode("utf-8", errors="ignore")
 
+                for part in re.split(r"~m~\d+~m~", chunk):
+                    if not part:
+                        continue
+                    if part.startswith("~h~"):
+                        ws.send(f"~m~{len(part)}~m~{part}")
+                        continue
+                    try:
+                        msg = json.loads(part)
+                    except json.JSONDecodeError:
+                        continue
+
+                    m = msg.get("m")
+                    if m in ("timescale_update", "du"):
+                        p = msg.get("p", [])
+                        if len(p) >= 2 and isinstance(p[1], dict):
+                            for val in p[1].values():
+                                if isinstance(val, dict) and isinstance(val.get("s"), list):
+                                    for bar in val["s"]:
+                                        v = bar.get("v", [])
+                                        if len(v) >= 5:
+                                            candles[int(v[0])] = (
+                                                float(v[1]),
+                                                float(v[2]),
+                                                float(v[3]),
+                                                float(v[4]),
+                                            )
+                    elif m == "series_completed":
+                        completed = True
+                    elif m in ("symbol_error", "critical_error", "protocol_error"):
+                        raise RuntimeError(f"TradingView error ({m}): {msg.get('p')}")
+
+                if completed and candles:
+                    break
+
+            if not candles:
+                raise RuntimeError("TradingView tidak mengirim data candle.")
+
+            rows = []
+            for ts in sorted(candles.keys()):
+                o, h, l, c = candles[ts]
+                dt_wib = (
+                    datetime.fromtimestamp(ts, tz=timezone.utc) + timedelta(hours=7)
+                ).replace(tzinfo=None)
+                rows.append({"datetime": dt_wib, "open": o, "high": h, "low": l, "close": c})
+
+            df = pd.DataFrame(rows)
             df = _drop_weekend_and_unclosed(df, interval)
             if len(df) < 55:
                 raise RuntimeError(f"Candle tertutup TradingView terlalu sedikit: {len(df)}")
@@ -85,6 +155,12 @@ def _fetch_tvdatafeed(interval: str, outputsize: int) -> pd.DataFrame:
             print(f"Percobaan TradingView ke-{attempt + 1} ({interval}) gagal: {exc}")
             if attempt == 0:
                 time.sleep(2)
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
 
     raise RuntimeError(f"Gagal ambil data TradingView: {last_err}")
 
@@ -124,7 +200,7 @@ def get_xau_data(interval: str = "15min", outputsize: int = 500) -> pd.DataFrame
     source_tag = "TV:FOREXCOM"
 
     try:
-        df = _fetch_tvdatafeed(interval=interval, outputsize=outputsize)
+        df = _fetch_tv_direct(interval=interval, outputsize=outputsize)
     except Exception as tv_err:
         print(f"Pindah ke cadangan Twelve Data ({interval}) karena: {tv_err}")
         df = _fetch_twelvedata(interval=interval, outputsize=outputsize)
