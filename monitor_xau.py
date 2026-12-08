@@ -716,9 +716,8 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
 
     return None
 
-
 def detect_ema9_pullback_signal(df: pd.DataFrame):
-    """Strategi Pullback: Pre-Alert maju 1 step saat tren bersih & masuk zona siaga EMA 9."""
+    """Strategi Pullback: tangkap awal tren baru, zona siaga EMA 9, & rejection wick hingga EMA 21."""
     sideways, reason = is_sideways_market(df)
     if sideways:
         print(f"Filter Anti-Sideways aktif (Pullback EMA 9): {reason}")
@@ -726,6 +725,7 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
 
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
+    prev2 = df.iloc[-3]
     ref_slope = df.iloc[-4]
     prev_ref_slope = df.iloc[-5]
 
@@ -746,18 +746,36 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
     curr_body = abs(curr["close"] - curr["open"])
     prev1_body = abs(prev1["close"] - prev1["open"])
 
-    # Wajib ada jarak tren minimal antara EMA 9 dan EMA 50 agar tidak tertipu lilitan sideways
-    trend_wide_enough = abs(curr["ema9"] - curr["ema50"]) >= max(2.5, 0.70 * atr)
+    # Jarak tren minimal EMA 9 vs EMA 50 dibatasi max 3.5 poin agar tidak tercekik ATR besar sesi AS
+    min_trend_gap = max(2.2, min(3.5, 0.45 * atr))
+    trend_wide_enough = abs(curr["ema9"] - curr["ema50"]) >= min_trend_gap
 
-    bull_trend = (
-        trend_wide_enough
-        and curr["ema9"] > curr["ema21"] > curr["ema50"]
-        and curr["ema9"] > ref_slope["ema9"]
+    # Struktur rapi (9-21-50) ATAU awal tren baru saat EMA 21 & EMA 50 persis bersilangan (<= 1.0 poin)
+    bull_ema_ok = (curr["ema9"] > curr["ema21"] > curr["ema50"]) or (
+        curr["ema9"] > max(curr["ema21"], curr["ema50"])
+        and curr["ema21"] > prev1["ema21"]
+        and (curr["ema50"] - curr["ema21"]) <= 1.0
     )
-    bear_trend = (
-        trend_wide_enough
-        and curr["ema9"] < curr["ema21"] < curr["ema50"]
-        and curr["ema9"] < ref_slope["ema9"]
+    bear_ema_ok = (curr["ema9"] < curr["ema21"] < curr["ema50"]) or (
+        curr["ema9"] < min(curr["ema21"], curr["ema50"])
+        and curr["ema21"] < prev1["ema21"]
+        and (curr["ema21"] - curr["ema50"]) <= 1.0
+    )
+
+    bull_trend = trend_wide_enough and bull_ema_ok and (curr["ema9"] > ref_slope["ema9"])
+    bear_trend = trend_wide_enough and bear_ema_ok and (curr["ema9"] < ref_slope["ema9"])
+
+    prev1_min_trend_gap = max(2.2, min(3.5, 0.45 * prev1_atr))
+    prev1_trend_wide = abs(prev1["ema9"] - prev1["ema50"]) >= prev1_min_trend_gap
+    prev1_bull_ema_ok = (prev1["ema9"] > prev1["ema21"] > prev1["ema50"]) or (
+        prev1["ema9"] > max(prev1["ema21"], prev1["ema50"])
+        and prev1["ema21"] > prev2["ema21"]
+        and (prev1["ema50"] - prev1["ema21"]) <= 1.0
+    )
+    prev1_bear_ema_ok = (prev1["ema9"] < prev1["ema21"] < prev1["ema50"]) or (
+        prev1["ema9"] < min(prev1["ema21"], prev1["ema50"])
+        and prev1["ema21"] < prev2["ema21"]
+        and (prev1["ema21"] - prev1["ema50"]) <= 1.0
     )
 
     # ================= BULLISH PULLBACK =================
@@ -769,23 +787,26 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
         )
         curr_touched_ema9 = (
             curr["low"] <= (curr["ema9"] + touch_buffer)
-            and curr["low"] > curr["ema21"]
+            and curr["close"] > curr["ema21"]
         )
         curr_starts_near_ema9 = (
             min(curr["open"], curr["low"]) <= (curr["ema9"] + near_ema9_limit)
         )
 
+        # Izinkan sumbu bawah menyolek EMA 21/50 selama badan tetap tutup solid di atas EMA 9 & 21
         if (
             (prev1_touched_ema9 or curr_touched_ema9)
             and curr_starts_near_ema9
             and curr["close"] > curr["open"]
             and curr["close"] > curr["ema9"]
+            and curr["close"] > curr["ema21"]
             and curr["close"] > prev1["close"]
-            and curr["low"] > curr["ema21"]
+            and curr["open"] >= (curr["ema21"] - 0.5 * touch_buffer)
+            and curr["low"] >= (min(curr["ema21"], curr["ema50"]) - touch_buffer)
         ):
             return (
                 "🟢 <b>BULLISH CONTINUATION READY (EMA 9 Bounce)</b>",
-                "Candle pantulan pertama resmi tutup dari area EMA 9 biru dan lanjut naik.",
+                "Candle pantulan resmi tutup solid dari area EMA 9 biru dan lanjut naik.",
                 "buy",
             )
 
@@ -799,7 +820,8 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
 
         prev1_dist_ema9 = prev1["close"] - prev1["ema9"]
         prev1_already_alerted = (
-            prev1["ema9"] > prev1["ema21"] > prev1["ema50"]
+            prev1_trend_wide
+            and prev1_bull_ema_ok
             and prev1["ema9"] > prev_ref_slope["ema9"]
             and ((prev1["close"] <= prev1["open"]) or (prev1_body <= 0.50 * prev1_atr))
             and prev1_dist_ema9 <= prev1_approach_limit
@@ -829,23 +851,26 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
         )
         curr_touched_ema9 = (
             curr["high"] >= (curr["ema9"] - touch_buffer)
-            and curr["high"] < curr["ema21"]
+            and curr["close"] < curr["ema21"]
         )
         curr_starts_near_ema9 = (
             max(curr["open"], curr["high"]) >= (curr["ema9"] - near_ema9_limit)
         )
 
+        # Izinkan sumbu atas menyolek EMA 21/50 selama badan tetap tutup solid di bawah EMA 9 & 21
         if (
             (prev1_touched_ema9 or curr_touched_ema9)
             and curr_starts_near_ema9
             and curr["close"] < curr["open"]
             and curr["close"] < curr["ema9"]
+            and curr["close"] < curr["ema21"]
             and curr["close"] < prev1["close"]
-            and curr["high"] < curr["ema21"]
+            and curr["open"] <= (curr["ema21"] + 0.5 * touch_buffer)
+            and curr["high"] <= (max(curr["ema21"], curr["ema50"]) + touch_buffer)
         ):
             return (
                 "🔴 <b>BEARISH CONTINUATION READY (EMA 9 Bounce)</b>",
-                "Candle pantulan pertama resmi tutup dari area EMA 9 biru dan lanjut turun.",
+                "Candle pantulan resmi tutup solid dari area EMA 9 biru dan lanjut turun.",
                 "sell",
             )
 
@@ -859,7 +884,8 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
 
         prev1_dist_ema9 = prev1["ema9"] - prev1["close"]
         prev1_already_alerted = (
-            prev1["ema9"] < prev1["ema21"] < prev1["ema50"]
+            prev1_trend_wide
+            and prev1_bear_ema_ok
             and prev1["ema9"] < prev_ref_slope["ema9"]
             and ((prev1["close"] >= prev1["open"]) or (prev1_body <= 0.50 * prev1_atr))
             and prev1_dist_ema9 <= prev1_approach_limit
@@ -881,6 +907,7 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
             )
 
     return None
+
 
 def send_telegram(message: str):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
