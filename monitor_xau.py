@@ -1,10 +1,17 @@
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import requests
 
-API_KEY = os.environ["TWELVEDATA_API_KEY"]
+try:
+    from tvDatafeed import Interval, TvDatafeed
+except Exception:
+    TvDatafeed = None
+    Interval = None
+
+API_KEY = os.environ.get("TWELVEDATA_API_KEY", "")
 BOT_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 SYMBOL = "XAU/USD"
@@ -15,52 +22,122 @@ TARGET_MIN_POINTS = 3.0
 TARGET_MAX_POINTS = 5.0
 
 
-def get_xau_data(interval: str = "15min", outputsize: int = 500) -> pd.DataFrame:
+def _drop_weekend_and_unclosed(df: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """Buang candle akhir pekan (Sabtu >= 05:00 s/d Senin < 05:00 WIB) & candle yang belum tutup."""
+    bar_minutes = 5 if interval == "5min" else 15
+    now_wib = datetime.now(timezone(timedelta(hours=7))).replace(tzinfo=None)
+
+    wd = df["datetime"].dt.weekday
+    hr = df["datetime"].dt.hour
+    is_weekend = (
+        ((wd == 5) & (hr >= 5))
+        | (wd == 6)
+        | ((wd == 0) & (hr < 5))
+    )
+    df = df[~is_weekend].copy()
+    df = df[df["datetime"] + pd.Timedelta(minutes=bar_minutes) <= now_wib].copy()
+    df = (
+        df.drop_duplicates(subset=["datetime"])
+        .sort_values("datetime")
+        .reset_index(drop=True)
+    )
+    return df
+
+
+def _fetch_tvdatafeed(interval: str, outputsize: int) -> pd.DataFrame:
+    """Tarik data langsung dari TradingView (FOREXCOM:XAUUSD)."""
+    if TvDatafeed is None or Interval is None:
+        raise RuntimeError("Library tvDatafeed belum terpasang.")
+
+    tv_interval = Interval.in_5_minute if interval == "5min" else Interval.in_15_minute
+    last_err = None
+
+    for attempt in range(2):
+        try:
+            tv = TvDatafeed()
+            raw = tv.get_hist(
+                symbol="XAUUSD",
+                exchange="FOREXCOM",
+                interval=tv_interval,
+                n_bars=outputsize,
+            )
+            if raw is None or raw.empty:
+                raise RuntimeError("TradingView mengembalikan data kosong.")
+
+            df = raw.reset_index()
+            df = df.rename(columns={df.columns[0]: "datetime"})
+            df = df[["datetime", "open", "high", "low", "close"]].copy()
+
+            # Konversi dari zona waktu server (UTC di GitHub Actions) ke WIB (UTC+7)
+            local_offset = datetime.now().astimezone().utcoffset() or timedelta(0)
+            shift_to_wib = timedelta(hours=7) - local_offset
+            df["datetime"] = pd.to_datetime(df["datetime"]) + shift_to_wib
+
+            for col in ["open", "high", "low", "close"]:
+                df[col] = df[col].astype(float)
+
+            df = _drop_weekend_and_unclosed(df, interval)
+            if len(df) < 55:
+                raise RuntimeError(f"Candle tertutup TradingView terlalu sedikit: {len(df)}")
+            return df
+        except Exception as exc:
+            last_err = exc
+            print(f"Percobaan TradingView ke-{attempt + 1} ({interval}) gagal: {exc}")
+            if attempt == 0:
+                time.sleep(2)
+
+    raise RuntimeError(f"Gagal ambil data TradingView: {last_err}")
+
+
+def _fetch_twelvedata(interval: str, outputsize: int) -> pd.DataFrame:
+    """Cadangan otomatis (fallback) ke Twelve Data jika TradingView sedang rewel."""
+    if not API_KEY:
+        raise RuntimeError("TWELVEDATA_API_KEY kosong, tidak bisa fallback.")
+
     url = "https://api.twelvedata.com/time_series"
     params = {
-        "symbol": SYMBOL,
+        "symbol": "XAU/USD",
         "interval": interval,
         "outputsize": outputsize,
-        "timezone": "Asia/Jakarta",
+        "timezone": "UTC",
         "apikey": API_KEY,
     }
     resp = requests.get(url, params=params, timeout=15)
-    resp.raise_for_status()
     data = resp.json()
-
     if "values" not in data:
-        raise RuntimeError(f"Failed to fetch {interval} market data: {data}")
+        raise RuntimeError(f"Gagal ambil data Twelve Data ({interval}): {data}")
 
     df = pd.DataFrame(data["values"])
-    df["datetime"] = pd.to_datetime(df["datetime"])
+    df["datetime"] = pd.to_datetime(df["datetime"]) + pd.Timedelta(hours=7)
     for col in ["open", "high", "low", "close"]:
         df[col] = df[col].astype(float)
 
-    df = df.drop_duplicates(subset=["datetime"]).sort_values("datetime").reset_index(drop=True)
-
-    # Buang candle akhir pekan (Sabtu >= 05:00 WIB, Minggu, Senin < 06:00 WIB)
-    is_weekend = (
-        ((df["datetime"].dt.day_of_week == 5) & (df["datetime"].dt.hour >= 5))
-        | (df["datetime"].dt.day_of_week == 6)
-        | ((df["datetime"].dt.day_of_week == 0) & (df["datetime"].dt.hour < 6))
-    )
-    df = df[~is_weekend].reset_index(drop=True)
-
-    # Ambil hanya candle yang benar-benar sudah resmi tutup berdasarkan jam WIB sekarang
-    candle_minutes = 5 if interval == "5min" else 15
-    now_wib = datetime.now(timezone(timedelta(hours=7))).replace(tzinfo=None)
-    df = df[df["datetime"] + pd.Timedelta(minutes=candle_minutes) <= now_wib].reset_index(drop=True)
-
+    df = df[["datetime", "open", "high", "low", "close"]].copy()
+    df = _drop_weekend_and_unclosed(df, interval)
     if len(df) < 55:
-        raise RuntimeError(f"Data candle {interval} terlalu sedikit: {len(df)}")
+        raise RuntimeError(f"Candle tertutup Twelve Data terlalu sedikit: {len(df)}")
+    return df
+
+
+def get_xau_data(interval: str = "15min", outputsize: int = 500) -> pd.DataFrame:
+    global SYMBOL
+    source_tag = "TV:FOREXCOM"
+
+    try:
+        df = _fetch_tvdatafeed(interval=interval, outputsize=outputsize)
+    except Exception as tv_err:
+        print(f"Pindah ke cadangan Twelve Data ({interval}) karena: {tv_err}")
+        df = _fetch_twelvedata(interval=interval, outputsize=outputsize)
+        source_tag = "Cadangan: TwelveData"
 
     if interval == "15min":
+        SYMBOL = f"XAU/USD [{source_tag}]"
+        now_wib = datetime.now(timezone(timedelta(hours=7))).replace(tzinfo=None)
         print(
-            f"Candle M15 tertutup bersih: {len(df)} | Awal: {df['datetime'].iloc[0]} | "
+            f"Sumber: {source_tag} | Candle M15 tertutup: {len(df)} | "
             f"Terakhir: {df['datetime'].iloc[-1]} | WIB: {now_wib.strftime('%H:%M:%S')}"
         )
     return df
-
 
 def calculate_psar(
     df: pd.DataFrame, af_start: float = 0.02, af_step: float = 0.02, af_max: float = 0.2
