@@ -381,7 +381,7 @@ def detect_squeeze_breakout_signal(df: pd.DataFrame):
 
 
 def detect_squeeze_pre_alert(df: pd.DataFrame):
-    """Pre-Alert Awal Tren: 3 EMA menyempit rapat dengan arah siap BUY atau SELL."""
+    """Pre-Alert Awal Tren: 3 EMA menyempit rapat dengan arah berbasis momentum candle + EMA."""
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
 
@@ -392,6 +392,7 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
     curr_max_ema = max(curr["ema9"], curr["ema21"], curr["ema50"])
     curr_min_ema = min(curr["ema9"], curr["ema21"], curr["ema50"])
     curr_spread = curr_max_ema - curr_min_ema
+    ema_mid = (curr_max_ema + curr_min_ema) / 2.0
 
     prev1_spread = (
         max(prev1["ema9"], prev1["ema21"], prev1["ema50"])
@@ -406,22 +407,40 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
     )
 
     if is_tightening and price_near_cluster:
-        # Hitung kecenderungan arah BUY vs SELL dari EMA, SAR, dan kemiringan EMA 9
+        body = abs(curr["close"] - curr["open"])
+        strong_body = body >= (0.45 * atr)
+        prev1_body_top = max(prev1["open"], prev1["close"])
+        prev1_body_bot = min(prev1["open"], prev1["close"])
+
         bias_score = 0
-        bias_score += 2 if curr["close"] >= curr["ema9"] else -2
-        bias_score += 1 if curr["close"] >= curr["ema21"] else -1
+        # 1. Momentum candle penutup (bobot utama agar tidak tertipu indikator lambat)
+        if curr["close"] > curr["open"]:
+            bias_score += 3 if (strong_body and curr["close"] > prev1_body_top) else 1
+        elif curr["close"] < curr["open"]:
+            bias_score -= 3 if (strong_body and curr["close"] < prev1_body_bot) else 1
+
+        # 2. Arah dorongan terhadap penutupan candle sebelumnya
+        if curr["close"] > prev1["close"]:
+            bias_score += 1
+        elif curr["close"] < prev1["close"]:
+            bias_score -= 1
+
+        # 3. Posisi harga terhadap titik tengah 3-EMA & EMA 9
+        bias_score += 1 if curr["close"] >= ema_mid else -1
+        bias_score += 1 if curr["close"] >= curr["ema9"] else -1
+
+        # 4. Posisi Parabolic SAR
         bias_score += 1 if curr["psar"] < curr["close"] else -1
-        bias_score += 1 if curr["ema9"] >= prev1["ema9"] else -1
 
         if bias_score >= 0:
             return (
                 "🟡 <b>PRE-ALERT SIAP BUY (3-EMA Merapat)</b>",
-                f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), arah condong menguji breakout ATAS. Siapkan pantauan BUY!",
+                f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), momentum condong menguji breakout ATAS. Siapkan pantauan BUY!",
                 "buy",
             )
         return (
             "🟠 <b>PRE-ALERT SIAP SELL (3-EMA Merapat)</b>",
-            f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), arah condong menguji breakout BAWAH. Siapkan pantauan SELL!",
+            f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), momentum condong menguji breakout BAWAH. Siapkan pantauan SELL!",
             "sell",
         )
 
