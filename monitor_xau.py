@@ -381,7 +381,7 @@ def detect_squeeze_breakout_signal(df: pd.DataFrame):
 
 
 def detect_squeeze_pre_alert(df: pd.DataFrame):
-    """Pre-Alert Awal Tren: 3 EMA menyempit rapat dengan arah berbasis momentum candle + EMA."""
+    """Pre-Alert Awal Tren: 3 EMA menyempit rapat dengan aturan arah tegas (tanpa SAR telat)."""
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
 
@@ -408,39 +408,55 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
 
     if is_tightening and price_near_cluster:
         body = abs(curr["close"] - curr["open"])
-        strong_body = body >= (0.45 * atr)
+        strong_body = body >= (0.50 * atr)
         prev1_body_top = max(prev1["open"], prev1["close"])
         prev1_body_bot = min(prev1["open"], prev1["close"])
 
-        bias_score = 0
-        # 1. Momentum candle penutup (bobot utama agar tidak tertipu indikator lambat)
-        if curr["close"] > curr["open"]:
-            bias_score += 3 if (strong_body and curr["close"] > prev1_body_top) else 1
-        elif curr["close"] < curr["open"]:
-            bias_score -= 3 if (strong_body and curr["close"] < prev1_body_bot) else 1
+        strong_bull = (
+            curr["close"] > curr["open"]
+            and strong_body
+            and curr["close"] > prev1_body_top
+        )
+        strong_bear = (
+            curr["close"] < curr["open"]
+            and strong_body
+            and curr["close"] < prev1_body_bot
+        )
 
-        # 2. Arah dorongan terhadap penutupan candle sebelumnya
-        if curr["close"] > prev1["close"]:
-            bias_score += 1
-        elif curr["close"] < prev1["close"]:
-            bias_score -= 1
+        # Aturan Mutlak 1: Harga di bawah SEMUA 3 EMA -> otomatis SELL (kecuali engulfing naik raksasa)
+        if curr["close"] < curr_min_ema and not strong_bull:
+            direction = "sell"
+        # Aturan Mutlak 2: Harga di atas SEMUA 3 EMA -> otomatis BUY (kecuali engulfing turun raksasa)
+        elif curr["close"] > curr_max_ema and not strong_bear:
+            direction = "buy"
+        else:
+            # Harga di dalam tumpukan 3 EMA: kemiringan EMA 9, struktur EMA, titik tengah, & candle impulsif kuat
+            bias_score = 0
+            bias_score += 2 if curr["ema9"] >= prev1["ema9"] else -2
+            bias_score += 1 if curr["ema9"] >= curr["ema21"] else -1
+            bias_score += 1 if curr["close"] >= ema_mid else -1
 
-        # 3. Posisi harga terhadap titik tengah 3-EMA & EMA 9
-        bias_score += 1 if curr["close"] >= ema_mid else -1
-        bias_score += 1 if curr["close"] >= curr["ema9"] else -1
+            if strong_bull and curr["close"] >= ema_mid:
+                bias_score += 4
+            elif strong_bear and curr["close"] <= ema_mid:
+                bias_score -= 4
 
-        # 4. Posisi Parabolic SAR
-        bias_score += 1 if curr["psar"] < curr["close"] else -1
+            if bias_score > 0:
+                direction = "buy"
+            elif bias_score < 0:
+                direction = "sell"
+            else:
+                direction = "buy" if curr["ema9"] >= prev1["ema9"] else "sell"
 
-        if bias_score >= 0:
+        if direction == "buy":
             return (
                 "🟡 <b>PRE-ALERT SIAP BUY (3-EMA Merapat)</b>",
-                f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), momentum condong menguji breakout ATAS. Siapkan pantauan BUY!",
+                f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), arah condong menguji breakout ATAS. Siapkan pantauan BUY!",
                 "buy",
             )
         return (
             "🟠 <b>PRE-ALERT SIAP SELL (3-EMA Merapat)</b>",
-            f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), momentum condong menguji breakout BAWAH. Siapkan pantauan SELL!",
+            f"Jarak 3 EMA menyempit ({curr_spread:.2f} poin), arah condong menguji breakout BAWAH. Siapkan pantauan SELL!",
             "sell",
         )
 
