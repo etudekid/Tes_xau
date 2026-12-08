@@ -22,7 +22,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install library
-        run: pip install -r requirements.txt && pip install --no-cache-dir websocket-client setuptools git+https://github.com/rongardF/tvdatafeed.git
+        run: pip install -r requirements.txt && pip install --no-cache-dir websocket-client
 
       - name: Jalankan pemantau XAUUSD
         env:
