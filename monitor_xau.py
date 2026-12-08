@@ -379,9 +379,89 @@ def detect_squeeze_breakout_signal(df: pd.DataFrame):
 
     return None
 
+def _nearest_fvg_distances(df: pd.DataFrame):
+    """Hitung jarak ke Bearish FVG aktif di atas & Bullish FVG aktif di bawah."""
+    sub = df.iloc[-26:]
+    highs = sub["high"].tolist()
+    lows = sub["low"].tolist()
+    closes = sub["close"].tolist()
+    curr_close = closes[-1]
+    n = len(closes)
+
+    nearest_bear_above = float("inf")
+    nearest_bull_below = float("inf")
+
+    for i in range(2, n - 1):
+        # Bullish FVG di bawah harga
+        if lows[i] > highs[i - 2]:
+            zone_bot, zone_top = highs[i - 2], lows[i]
+            if all(closes[j] >= zone_bot for j in range(i + 1, n)):
+                if curr_close >= zone_top:
+                    nearest_bull_below = min(nearest_bull_below, curr_close - zone_top)
+                elif zone_bot <= curr_close < zone_top:
+                    nearest_bull_below = 0.0
+
+        # Bearish FVG di atas harga
+        if highs[i] < lows[i - 2]:
+            zone_bot, zone_top = highs[i], lows[i - 2]
+            if all(closes[j] <= zone_top for j in range(i + 1, n)):
+                if curr_close <= zone_bot:
+                    nearest_bear_above = min(nearest_bear_above, zone_bot - curr_close)
+                elif zone_bot < curr_close <= zone_top:
+                    nearest_bear_above = 0.0
+
+    return nearest_bear_above, nearest_bull_below
+
+
+def is_sideways_market(df: pd.DataFrame):
+    """Filter Anti-Sideways: deteksi pasar datar/mengocok atau terjepit FVG atas-bawah."""
+    if len(df) < 30:
+        return False, ""
+
+    curr = df.iloc[-1]
+    atr = curr["atr"]
+    if pd.isna(atr) or atr == 0:
+        return False, ""
+
+    recent = df.iloc[-8:]
+    prev_8 = df.iloc[-9]
+
+    # 1. Hitung whipsaw (bolak-balik memotong EMA 21)
+    sides = [1 if c >= e else -1 for c, e in zip(recent["close"], recent["ema21"])]
+    side_flips = sum(1 for i in range(1, len(sides)) if sides[i] != sides[i - 1])
+    ema21_touches = sum(
+        1 for lo, hi, e in zip(recent["low"], recent["high"], recent["ema21"])
+        if lo <= e <= hi
+    )
+    whipsaw = (side_flips >= 3) or (ema21_touches >= 5)
+
+    # 2. Cek kemiringan EMA 21 & EMA 50 (mendatar = tidak ada tren)
+    ema21_move = abs(curr["ema21"] - prev_8["ema21"])
+    ema50_move = abs(curr["ema50"] - prev_8["ema50"])
+    flat_emas = (ema21_move <= 0.70 * atr) and (ema50_move <= 0.55 * atr)
+
+    # 3. Cek apakah harga terjepit FVG atas dan bawah sekaligus
+    pinch_limit = max(4.5, 1.0 * atr)
+    bear_above, bull_below = _nearest_fvg_distances(df)
+    fvg_pinched = (bear_above <= pinch_limit) and (bull_below <= pinch_limit)
+
+    if fvg_pinched:
+        return True, f"Terjepit FVG atas ({bear_above:.2f}) & bawah ({bull_below:.2f})"
+    if flat_emas and whipsaw:
+        return True, f"EMA datar & whipsaw EMA 21 ({side_flips}x balik, {ema21_touches}/8 sentuh)"
+    if side_flips >= 4:
+        return True, f"Whipsaw ekstrem ({side_flips}x bolak-balik EMA 21)"
+
+    return False, ""
+
 
 def detect_squeeze_pre_alert(df: pd.DataFrame):
-    """Pre-Alert Awal Tren: 3 EMA menyempit rapat dengan aturan arah tegas (tanpa SAR telat)."""
+    """Pre-Alert Awal Tren: 3 EMA menyempit rapat dengan Filter Anti-Sideways."""
+    sideways, reason = is_sideways_market(df)
+    if sideways:
+        print(f"Filter Anti-Sideways aktif (Pre-Alert 3-EMA): {reason}")
+        return None
+
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
 
@@ -423,14 +503,12 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
             and curr["close"] < prev1_body_bot
         )
 
-        # Aturan Mutlak 1: Harga di bawah SEMUA 3 EMA -> otomatis SELL (kecuali engulfing naik raksasa)
+        # Aturan Mutlak 1 & 2: harga di luar seluruh 3 EMA
         if curr["close"] < curr_min_ema and not strong_bull:
             direction = "sell"
-        # Aturan Mutlak 2: Harga di atas SEMUA 3 EMA -> otomatis BUY (kecuali engulfing turun raksasa)
         elif curr["close"] > curr_max_ema and not strong_bear:
             direction = "buy"
         else:
-            # Harga di dalam tumpukan 3 EMA: kemiringan EMA 9, struktur EMA, titik tengah, & candle impulsif kuat
             bias_score = 0
             bias_score += 2 if curr["ema9"] >= prev1["ema9"] else -2
             bias_score += 1 if curr["ema9"] >= curr["ema21"] else -1
@@ -448,6 +526,29 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
             else:
                 direction = "buy" if curr["ema9"] >= prev1["ema9"] else "sell"
 
+        # Jangan bunyi jika harga masih di area tengah/sisi berlawanan kotak 10 candle terakhir
+        box = df.iloc[-10:]
+        box_high = box["high"].max()
+        box_low = box["low"].min()
+        box_range = box_high - box_low
+        pos_in_box = (curr["close"] - box_low) / box_range if box_range > 0 else 0.5
+
+        if direction == "buy" and pos_in_box < 0.55:
+            print(f"Pre-Alert BUY ditahan: harga masih di bawah/tengah kotak ({pos_in_box:.2f})")
+            return None
+        if direction == "sell" and pos_in_box > 0.45:
+            print(f"Pre-Alert SELL ditahan: harga masih di atas/tengah kotak ({pos_in_box:.2f})")
+            return None
+
+        # Jangan bunyi jika langsung nabrak FVG di depan kurang dari 3.5 poin
+        bear_above, bull_below = _nearest_fvg_distances(df)
+        if direction == "buy" and bear_above < 3.5:
+            print(f"Pre-Alert BUY ditahan: langsung nabrak Bearish FVG ({bear_above:.2f} poin)")
+            return None
+        if direction == "sell" and bull_below < 3.5:
+            print(f"Pre-Alert SELL ditahan: langsung nabrak Bullish FVG ({bull_below:.2f} poin)")
+            return None
+
         if direction == "buy":
             return (
                 "🟡 <b>PRE-ALERT SIAP BUY (3-EMA Merapat)</b>",
@@ -464,7 +565,12 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
 
 
 def detect_ema9_pullback_signal(df: pd.DataFrame):
-    """Strategi Pullback: Pre-Alert maju 1 step saat koreksi masuk zona siaga EMA 9 (5–12 poin)."""
+    """Strategi Pullback: Pre-Alert maju 1 step saat tren bersih & masuk zona siaga EMA 9."""
+    sideways, reason = is_sideways_market(df)
+    if sideways:
+        print(f"Filter Anti-Sideways aktif (Pullback EMA 9): {reason}")
+        return None
+
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
     ref_slope = df.iloc[-4]
@@ -487,12 +593,17 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
     curr_body = abs(curr["close"] - curr["open"])
     prev1_body = abs(prev1["close"] - prev1["open"])
 
+    # Wajib ada jarak tren minimal antara EMA 9 dan EMA 50 agar tidak tertipu lilitan sideways
+    trend_wide_enough = abs(curr["ema9"] - curr["ema50"]) >= max(2.5, 0.70 * atr)
+
     bull_trend = (
-        curr["ema9"] > curr["ema21"] > curr["ema50"]
+        trend_wide_enough
+        and curr["ema9"] > curr["ema21"] > curr["ema50"]
         and curr["ema9"] > ref_slope["ema9"]
     )
     bear_trend = (
-        curr["ema9"] < curr["ema21"] < curr["ema50"]
+        trend_wide_enough
+        and curr["ema9"] < curr["ema21"] < curr["ema50"]
         and curr["ema9"] < ref_slope["ema9"]
     )
 
@@ -511,7 +622,6 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
             min(curr["open"], curr["low"]) <= (curr["ema9"] + near_ema9_limit)
         )
 
-        # 1. Konfirmasi pantulan lanjut naik
         if (
             (prev1_touched_ema9 or curr_touched_ema9)
             and curr_starts_near_ema9
@@ -526,7 +636,6 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
                 "buy",
             )
 
-        # 2. Pre-Alert Maju 1 Step dengan filter Zona Siaga EMA 9
         curr_is_pullback = (curr["close"] <= curr["open"]) or (curr_body <= 0.50 * atr)
         curr_dist_ema9 = curr["close"] - curr["ema9"]
         curr_in_zone = (
@@ -573,7 +682,6 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
             max(curr["open"], curr["high"]) >= (curr["ema9"] - near_ema9_limit)
         )
 
-        # 1. Konfirmasi pantulan lanjut turun
         if (
             (prev1_touched_ema9 or curr_touched_ema9)
             and curr_starts_near_ema9
@@ -588,7 +696,6 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
                 "sell",
             )
 
-        # 2. Pre-Alert Maju 1 Step dengan filter Zona Siaga EMA 9
         curr_is_pullback = (curr["close"] >= curr["open"]) or (curr_body <= 0.50 * atr)
         curr_dist_ema9 = curr["ema9"] - curr["close"]
         curr_in_zone = (
@@ -621,7 +728,6 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
             )
 
     return None
-
 
 def send_telegram(message: str):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
