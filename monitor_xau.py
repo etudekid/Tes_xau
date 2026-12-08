@@ -429,17 +429,28 @@ def detect_squeeze_pre_alert(df: pd.DataFrame):
 
 
 def detect_ema9_pullback_signal(df: pd.DataFrame):
-    """Strategi Pullback: Tren sudah jalan, candle istirahat menunggu EMA 9 biru lalu lanjut."""
+    """Strategi Pullback: Pre-Alert maju 1 step saat koreksi masuk zona siaga EMA 9 (5–12 poin)."""
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
-    prev2 = df.iloc[-3]
     ref_slope = df.iloc[-4]
+    prev_ref_slope = df.iloc[-5]
 
     atr = curr["atr"]
     if pd.isna(atr) or atr == 0:
         return None
 
-    touch_buffer = max(1.0, 0.25 * atr)
+    prev1_atr = prev1["atr"] if (not pd.isna(prev1["atr"]) and prev1["atr"] > 0) else atr
+
+    touch_buffer = max(1.0, 0.30 * atr)
+    prev1_touch_buffer = max(1.0, 0.30 * prev1_atr)
+    near_ema9_limit = max(2.5, 1.1 * atr)
+
+    # Zona siaga hybrid: dinamis 2.0 x ATR, dikunci minimal 5 poin & maksimal 12 poin
+    approach_limit = min(12.0, max(5.0, 2.0 * atr))
+    prev1_approach_limit = min(12.0, max(5.0, 2.0 * prev1_atr))
+
+    curr_body = abs(curr["close"] - curr["open"])
+    prev1_body = abs(prev1["close"] - prev1["open"])
 
     bull_trend = (
         curr["ema9"] > curr["ema21"] > curr["ema50"]
@@ -450,17 +461,25 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
         and curr["ema9"] < ref_slope["ema9"]
     )
 
-    # BULLISH Pullback
+    # ================= BULLISH PULLBACK =================
     if bull_trend:
-        prev_touched_ema9 = any(
-            is_resting_candle(c, atr, "bullish")
-            and c["low"] <= (c["ema9"] + touch_buffer)
-            and c["close"] > c["ema21"]
-            for c in [prev1, prev2]
+        prev1_touched_ema9 = (
+            prev1["low"] <= (prev1["ema9"] + prev1_touch_buffer)
+            and prev1["close"] > prev1["ema21"]
+            and ((prev1["close"] <= prev1["open"]) or (prev1_body <= 0.85 * prev1_atr))
+        )
+        curr_touched_ema9 = (
+            curr["low"] <= (curr["ema9"] + touch_buffer)
+            and curr["low"] > curr["ema21"]
+        )
+        curr_starts_near_ema9 = (
+            min(curr["open"], curr["low"]) <= (curr["ema9"] + near_ema9_limit)
         )
 
+        # 1. Konfirmasi pantulan lanjut naik
         if (
-            prev_touched_ema9
+            (prev1_touched_ema9 or curr_touched_ema9)
+            and curr_starts_near_ema9
             and curr["close"] > curr["open"]
             and curr["close"] > curr["ema9"]
             and curr["close"] > prev1["close"]
@@ -468,33 +487,61 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
         ):
             return (
                 "🟢 <b>BULLISH CONTINUATION READY (EMA 9 Bounce)</b>",
-                "Harga istirahat, terjemput EMA 9 biru, dan memantul lanjut naik.",
+                "Candle pantulan pertama resmi tutup dari area EMA 9 biru dan lanjut naik.",
                 "buy",
             )
 
-        if (
-            is_resting_candle(curr, atr, "bullish")
-            and curr["low"] <= (curr["ema9"] + touch_buffer)
+        # 2. Pre-Alert Maju 1 Step dengan filter Zona Siaga EMA 9
+        curr_is_pullback = (curr["close"] <= curr["open"]) or (curr_body <= 0.50 * atr)
+        curr_dist_ema9 = curr["close"] - curr["ema9"]
+        curr_in_zone = (
+            curr_dist_ema9 <= approach_limit
             and curr["close"] > curr["ema21"]
             and curr["close"] >= (curr["ema9"] - 0.5 * touch_buffer)
-        ):
+        )
+
+        prev1_dist_ema9 = prev1["close"] - prev1["ema9"]
+        prev1_already_alerted = (
+            prev1["ema9"] > prev1["ema21"] > prev1["ema50"]
+            and prev1["ema9"] > prev_ref_slope["ema9"]
+            and ((prev1["close"] <= prev1["open"]) or (prev1_body <= 0.50 * prev1_atr))
+            and prev1_dist_ema9 <= prev1_approach_limit
+            and prev1["close"] > prev1["ema21"]
+            and prev1["close"] >= (prev1["ema9"] - 0.5 * prev1_touch_buffer)
+        )
+
+        if curr_is_pullback and curr_in_zone and not prev1_already_alerted:
+            if curr["low"] <= (curr["ema9"] + touch_buffer):
+                return (
+                    "🟡 <b>PRE-ALERT SIAP BUY (Sentuh EMA 9 Biru)</b>",
+                    "Tren naik aktif. Harga sudah menyentuh EMA 9 biru—siapkan pantauan BUY.",
+                    "buy",
+                )
             return (
-                "🟡 <b>PRE-ALERT SIAP BUY (Istirahat di EMA 9 Biru)</b>",
-                "Tren naik aktif. Harga sedang istirahat menyentuh EMA 9—siapkan pantauan BUY.",
+                "🟡 <b>PRE-ALERT SIAP BUY (Mendekati EMA 9 Biru)</b>",
+                f"Tren naik aktif. Harga masuk zona siaga ({curr_dist_ema9:.2f} poin di atas EMA 9, batas {approach_limit:.1f} poin)—siapkan analisa &amp; pantau saat menyentuh garis biru.",
                 "buy",
             )
 
-    # BEARISH Pullback
+    # ================= BEARISH PULLBACK =================
     if bear_trend:
-        prev_touched_ema9 = any(
-            is_resting_candle(c, atr, "bearish")
-            and c["high"] >= (c["ema9"] - touch_buffer)
-            and c["close"] < c["ema21"]
-            for c in [prev1, prev2]
+        prev1_touched_ema9 = (
+            prev1["high"] >= (prev1["ema9"] - prev1_touch_buffer)
+            and prev1["close"] < prev1["ema21"]
+            and ((prev1["close"] >= prev1["open"]) or (prev1_body <= 0.85 * prev1_atr))
+        )
+        curr_touched_ema9 = (
+            curr["high"] >= (curr["ema9"] - touch_buffer)
+            and curr["high"] < curr["ema21"]
+        )
+        curr_starts_near_ema9 = (
+            max(curr["open"], curr["high"]) >= (curr["ema9"] - near_ema9_limit)
         )
 
+        # 1. Konfirmasi pantulan lanjut turun
         if (
-            prev_touched_ema9
+            (prev1_touched_ema9 or curr_touched_ema9)
+            and curr_starts_near_ema9
             and curr["close"] < curr["open"]
             and curr["close"] < curr["ema9"]
             and curr["close"] < prev1["close"]
@@ -502,19 +549,39 @@ def detect_ema9_pullback_signal(df: pd.DataFrame):
         ):
             return (
                 "🔴 <b>BEARISH CONTINUATION READY (EMA 9 Bounce)</b>",
-                "Harga istirahat, terjemput EMA 9 biru, dan memantul lanjut turun.",
+                "Candle pantulan pertama resmi tutup dari area EMA 9 biru dan lanjut turun.",
                 "sell",
             )
 
-        if (
-            is_resting_candle(curr, atr, "bearish")
-            and curr["high"] >= (curr["ema9"] - touch_buffer)
+        # 2. Pre-Alert Maju 1 Step dengan filter Zona Siaga EMA 9
+        curr_is_pullback = (curr["close"] >= curr["open"]) or (curr_body <= 0.50 * atr)
+        curr_dist_ema9 = curr["ema9"] - curr["close"]
+        curr_in_zone = (
+            curr_dist_ema9 <= approach_limit
             and curr["close"] < curr["ema21"]
             and curr["close"] <= (curr["ema9"] + 0.5 * touch_buffer)
-        ):
+        )
+
+        prev1_dist_ema9 = prev1["ema9"] - prev1["close"]
+        prev1_already_alerted = (
+            prev1["ema9"] < prev1["ema21"] < prev1["ema50"]
+            and prev1["ema9"] < prev_ref_slope["ema9"]
+            and ((prev1["close"] >= prev1["open"]) or (prev1_body <= 0.50 * prev1_atr))
+            and prev1_dist_ema9 <= prev1_approach_limit
+            and prev1["close"] < prev1["ema21"]
+            and prev1["close"] <= (prev1["ema9"] + 0.5 * prev1_touch_buffer)
+        )
+
+        if curr_is_pullback and curr_in_zone and not prev1_already_alerted:
+            if curr["high"] >= (curr["ema9"] - touch_buffer):
+                return (
+                    "🟠 <b>PRE-ALERT SIAP SELL (Sentuh EMA 9 Biru)</b>",
+                    "Tren turun aktif. Harga sudah menyentuh EMA 9 biru—siapkan pantauan SELL.",
+                    "sell",
+                )
             return (
-                "🟠 <b>PRE-ALERT SIAP SELL (Istirahat di EMA 9 Biru)</b>",
-                "Tren turun aktif. Harga sedang istirahat menyentuh EMA 9—siapkan pantauan SELL.",
+                "🟠 <b>PRE-ALERT SIAP SELL (Mendekati EMA 9 Biru)</b>",
+                f"Tren turun aktif. Harga masuk zona siaga ({curr_dist_ema9:.2f} poin di bawah EMA 9, batas {approach_limit:.1f} poin)—siapkan analisa &amp; pantau saat menyentuh garis biru.",
                 "sell",
             )
 
