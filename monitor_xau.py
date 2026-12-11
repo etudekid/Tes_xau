@@ -491,11 +491,6 @@ def detect_rest_structure_m5(df: pd.DataFrame):
     1. BREAKOUT LANJUT TREN (candle tutup menembus kotak istirahat)
     2. PRE-ALERT STRUKTUR ISTIRAHAT (kotak matang & EMA 9 sudah menyusul)
     """
-    sideways, reason = is_sideways_m5(df)
-    if sideways:
-        print(f"Filter Anti-Sideways M5 aktif (Flag): {reason}")
-        return None
-
     curr = df.iloc[-1]
     atr = curr["atr"]
     if pd.isna(atr) or atr == 0:
@@ -569,11 +564,6 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
     1. SAR RESMI BERUBAH (titik pertama muncul di sisi berlawanan)
     2. PRE-ALERT SAR AKAN BERUBAH (posisi garis hijau: harga sudah tipis di depan Next SAR)
     """
-    sideways, reason = is_sideways_m5(df)
-    if sideways:
-        print(f"Filter Anti-Sideways M5 aktif: {reason}")
-        return None
-
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
     prev2 = df.iloc[-3]
@@ -607,7 +597,6 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
 
     # A. SAR saat ini masih SELL (di atas), harga mendekati Next SAR -> AKAN BERUBAH KE BUY
     if not curr_bull:
-        # Tahan Pre-Alert SAR lawan arah jika Bear Flag masih aktif bertahan
         if active_flag is not None and active_flag[0] == "sell":
             print("Pre-Alert SAR BUY ditahan: struktur Bear Flag masih aktif.")
             return None
@@ -640,7 +629,6 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
 
     # B. SAR saat ini masih BUY (di bawah), harga mendekati Next SAR -> AKAN BERUBAH KE SELL
     if curr_bull:
-        # Tahan Pre-Alert SAR lawan arah jika Bull Flag masih aktif bertahan
         if active_flag is not None and active_flag[0] == "buy":
             print("Pre-Alert SAR SELL ditahan: struktur Bull Flag masih aktif.")
             return None
@@ -698,7 +686,7 @@ def main():
     curr = df.iloc[-1]
 
     sideways, sw_reason = is_sideways_m5(df)
-    active_flag = _check_flag_setup(df) if not sideways else None
+    active_flag = _check_flag_setup(df)
 
     # Prioritaskan sinyal Struktur Istirahat (Bull/Bear Flag), lalu sinyal SAR M5
     signal = detect_rest_structure_m5(df)
@@ -715,10 +703,14 @@ def main():
     else:
         flag_text = "Tidak ada"
 
+    sw_text = f"⚠️ SEDANG SIDEWAYS ({sw_reason})" if sideways else "✅ TIDAK SIDEWAYS (Pasar Aktif)"
+    sw_banner = f"⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b> ({sw_reason})\n" if sideways else ""
+
     if signal:
         title, detail, _ = signal
         msg = (
             f"{title}\n"
+            f"{sw_banner}"
             f"{detail}\n\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
@@ -727,15 +719,14 @@ def main():
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f}\n"
             f"Struktur Istirahat: {flag_text}\n"
-            f"Filter Sideways: ✅ LOLOS (Pasar Aktif)\n"
+            f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
-        print("Sinyal M5 terkirim:", title)
+        print(f"Sinyal M5 terkirim: {title} | Sideways={sideways}")
         return
 
     if TEST_MODE:
-        sw_text = f"⛔ SIDEWAYS ({sw_reason})" if sideways else "✅ TIDAK SIDEWAYS (Pasar Aktif)"
         msg = (
             f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Flag)</b>\n"
             f"Tidak ada sinyal SAR maupun Struktur Istirahat pada candle M5 terbaru.\n\n"
