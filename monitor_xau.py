@@ -217,7 +217,7 @@ def get_xau_data(interval: str = "5min", outputsize: int = 400) -> pd.DataFrame:
 # ==================== INDIKATOR ====================
 
 def calculate_psar(df: pd.DataFrame, start: float = 0.02, inc: float = 0.02, max_af: float = 0.20):
-    """Parabolic SAR identik dengan TradingView ta.sar(0.02, 0.02, 0.2) + proyeksi Next SAR."""
+    """Parabolic SAR identik 100% dengan rumus resmi TradingView ta.sar(0.02, 0.02, 0.2)."""
     highs = df["high"].tolist()
     lows = df["low"].tolist()
     closes = df["close"].tolist()
@@ -229,55 +229,64 @@ def calculate_psar(df: pd.DataFrame, start: float = 0.02, inc: float = 0.02, max
     if n < 3:
         return pd.Series(psar, index=df.index), pd.Series(bull_flags, index=df.index), float("nan")
 
-    bull = closes[1] >= closes[0]
-    if bull:
-        sar = lows[0]
-        ep = max(highs[0], highs[1])
+    # Inisialisasi persis bar_index == 1 pada TradingView ta.sar
+    is_below = closes[1] > closes[0]
+    if is_below:
+        max_min = highs[1]
+        result = lows[0]
     else:
-        sar = highs[0]
-        ep = min(lows[0], lows[1])
-    af = start
+        max_min = lows[1]
+        result = highs[0]
+    acceleration = start
 
-    psar[0] = sar
-    bull_flags[0] = bull
-    psar[1] = sar
-    bull_flags[1] = bull
+    for i in range(1, n):
+        is_first_trend_bar = (i == 1)
 
-    for i in range(2, n):
-        sar = sar + af * (ep - sar)
+        # 1. Proyeksi SAR SEBELUM clamp (persis TradingView)
+        result = result + acceleration * (max_min - result)
 
-        if bull:
-            sar = min(sar, lows[i - 1], lows[i - 2])
-            if lows[i] < sar:
-                bull = False
-                sar = max(ep, highs[i - 1], highs[i])
-                ep = lows[i]
-                af = start
-            else:
-                if highs[i] > ep:
-                    ep = highs[i]
-                    af = min(af + inc, max_af)
+        # 2. Cek balik arah (flip) SEBELUM clamp
+        if is_below:
+            if result > lows[i]:
+                is_first_trend_bar = True
+                is_below = False
+                result = max(highs[i], max_min)
+                max_min = lows[i]
+                acceleration = start
         else:
-            sar = max(sar, highs[i - 1], highs[i - 2])
-            if highs[i] > sar:
-                bull = True
-                sar = min(ep, lows[i - 1], lows[i])
-                ep = highs[i]
-                af = start
+            if result < highs[i]:
+                is_first_trend_bar = True
+                is_below = True
+                result = min(lows[i], max_min)
+                max_min = highs[i]
+                acceleration = start
+
+        # 3. Update EP (max_min) & AF hanya jika bukan bar pertama tren baru
+        if not is_first_trend_bar:
+            if is_below:
+                if highs[i] > max_min:
+                    max_min = highs[i]
+                    acceleration = min(acceleration + inc, max_af)
             else:
-                if lows[i] < ep:
-                    ep = lows[i]
-                    af = min(af + inc, max_af)
+                if lows[i] < max_min:
+                    max_min = lows[i]
+                    acceleration = min(acceleration + inc, max_af)
 
-        psar[i] = sar
-        bull_flags[i] = bull
+        # 4. Clamp terhadap 2 candle sebelumnya DI AKHIR bar (persis TradingView)
+        if is_below:
+            result = min(result, lows[i - 1])
+            if i > 1:
+                result = min(result, lows[i - 2])
+        else:
+            result = max(result, highs[i - 1])
+            if i > 1:
+                result = max(result, highs[i - 2])
 
-    # Proyeksi tepat level SAR pada candle M5 berjalan berikutnya (titik pemicu flip)
-    next_sar = sar + af * (ep - sar)
-    if bull:
-        next_sar = min(next_sar, lows[-1], lows[-2])
-    else:
-        next_sar = max(next_sar, highs[-1], highs[-2])
+        psar[i] = result
+        bull_flags[i] = is_below
+
+    # Level pemicu flip SAR pada candle M5 berjalan berikutnya (persis TradingView)
+    next_sar = result + acceleration * (max_min - result)
 
     return pd.Series(psar, index=df.index), pd.Series(bull_flags, index=df.index), float(next_sar)
 
