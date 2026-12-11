@@ -389,9 +389,172 @@ def is_sideways_m5(df: pd.DataFrame):
     return False, ""
 
 
+# ==================== DETEKSI STRUKTUR ISTIRAHAT (BULL/BEAR FLAG M5) ====================
+
+def _check_flag_setup(sub_df: pd.DataFrame):
+    """Cek apakah 4 candle terakhir membentuk kotak istirahat rapat di puncak/dasar tren kuat."""
+    if len(sub_df) < 25:
+        return None
+
+    curr = sub_df.iloc[-1]
+    atr = curr["atr"]
+    adx = curr["adx"]
+    if pd.isna(atr) or atr == 0 or adx < 20.0:
+        return None
+
+    base = sub_df.iloc[-4:]
+    imp = sub_df.iloc[-14:-3]
+    base_high = float(base["high"].max())
+    base_low = float(base["low"].min())
+    base_range = base_high - base_low
+    close_span = float(base["close"].max() - base["close"].min())
+
+    # Rentang kotak harus rapat dan harga tutup tidak liar
+    if base_range <= 0 or base_range > max(7.5, 2.2 * atr):
+        return None
+    if close_span > max(5.5, 1.5 * atr):
+        return None
+
+    # --- BULL FLAG (Istirahat di puncak tren naik) ---
+    bull_trend = (
+        curr["ema9"] > curr["ema21"] > curr["ema50"]
+        and bool(curr["psar_bull"])
+        and curr["ema9"] > sub_df["ema9"].iloc[-5]
+        and curr["ema21"] > sub_df["ema21"].iloc[-6]
+        and (curr["ema9"] - curr["ema21"]) >= max(1.5, 0.45 * atr)
+        and (curr["ema21"] - curr["ema50"]) >= max(2.0, 0.65 * atr)
+    )
+    if bull_trend:
+        imp_move = base_high - float(imp["low"].min())
+        has_pause_candle = bool((base["close"] <= base["open"]).any())
+        holds_high = (
+            bool((base["low"] > base["ema21"]).all())
+            and bool((base["close"] >= (base["ema9"] - 0.35 * atr)).all())
+        )
+        ema9_caught_up = (
+            (base_low - curr["ema9"]) <= max(2.5, 0.95 * atr)
+            and (curr["close"] - curr["ema9"]) <= max(6.5, 1.9 * atr)
+        )
+        if (
+            imp_move >= max(8.0, 2.5 * atr)
+            and base_range <= (0.48 * imp_move)
+            and has_pause_candle
+            and holds_high
+            and ema9_caught_up
+        ):
+            return ("buy", base_high, base_low, base_range)
+
+    # --- BEAR FLAG (Istirahat di dasar tren turun) ---
+    bear_trend = (
+        curr["ema9"] < curr["ema21"] < curr["ema50"]
+        and (not bool(curr["psar_bull"]))
+        and curr["ema9"] < sub_df["ema9"].iloc[-5]
+        and curr["ema21"] < sub_df["ema21"].iloc[-6]
+        and (curr["ema21"] - curr["ema9"]) >= max(1.5, 0.45 * atr)
+        and (curr["ema50"] - curr["ema21"]) >= max(2.0, 0.65 * atr)
+    )
+    if bear_trend:
+        imp_move = float(imp["high"].max()) - base_low
+        has_pause_candle = bool((base["close"] >= base["open"]).any())
+        holds_low = (
+            bool((base["high"] < base["ema21"]).all())
+            and bool((base["close"] <= (base["ema9"] + 0.35 * atr)).all())
+        )
+        ema9_caught_up = (
+            (curr["ema9"] - base_high) <= max(2.5, 0.95 * atr)
+            and (curr["ema9"] - curr["close"]) <= max(6.5, 1.9 * atr)
+        )
+        if (
+            imp_move >= max(8.0, 2.5 * atr)
+            and base_range <= (0.48 * imp_move)
+            and has_pause_candle
+            and holds_low
+            and ema9_caught_up
+        ):
+            return ("sell", base_high, base_low, base_range)
+
+    return None
+
+
+def detect_rest_structure_m5(df: pd.DataFrame):
+    """
+    Deteksi struktur istirahat di tren kuat (Bull/Bear Flag M5):
+    1. BREAKOUT LANJUT TREN (candle tutup menembus kotak istirahat)
+    2. PRE-ALERT STRUKTUR ISTIRAHAT (kotak matang & EMA 9 sudah menyusul)
+    """
+    sideways, reason = is_sideways_m5(df)
+    if sideways:
+        print(f"Filter Anti-Sideways M5 aktif (Flag): {reason}")
+        return None
+
+    curr = df.iloc[-1]
+    atr = curr["atr"]
+    if pd.isna(atr) or atr == 0:
+        return None
+
+    prev_flag = _check_flag_setup(df.iloc[:-1])
+    curr_flag = _check_flag_setup(df)
+
+    # --- 1. KONFIRMASI BREAKOUT LANJUT TREN ---
+    if prev_flag is not None:
+        f_dir, base_high, base_low, base_range = prev_flag
+        body = abs(curr["close"] - curr["open"])
+
+        if (
+            f_dir == "buy"
+            and curr["close"] > curr["open"]
+            and curr["close"] > base_high
+            and bool(curr["psar_bull"])
+            and curr["ema9"] > curr["ema21"] > curr["ema50"]
+            and body >= (0.25 * atr)
+        ):
+            return (
+                "🚀 <b>BREAKOUT LANJUT NAIK (Bull Flag M5)</b>",
+                f"Harga resmi tutup di atas kotak istirahat <b>{base_low:.2f}–{base_high:.2f}</b> "
+                f"(lebar {base_range:.2f} poin). Struktur tren naik lanjut!",
+                "buy",
+            )
+
+        if (
+            f_dir == "sell"
+            and curr["close"] < curr["open"]
+            and curr["close"] < base_low
+            and (not bool(curr["psar_bull"]))
+            and curr["ema9"] < curr["ema21"] < curr["ema50"]
+            and body >= (0.25 * atr)
+        ):
+            return (
+                "☄️ <b>BREAKOUT LANJUT TURUN (Bear Flag M5)</b>",
+                f"Harga resmi tutup di bawah kotak istirahat <b>{base_low:.2f}–{base_high:.2f}</b> "
+                f"(lebar {base_range:.2f} poin). Struktur tren turun lanjut!",
+                "sell",
+            )
+
+    # --- 2. PRE-ALERT STRUKTUR ISTIRAHAT (Anti-Spam: hanya sekali saat baru matang) ---
+    if curr_flag is not None and prev_flag is None:
+        f_dir, base_high, base_low, base_range = curr_flag
+        if f_dir == "buy":
+            return (
+                "🏁 <b>PRE-ALERT STRUKTUR ISTIRAHAT BUY (Bull Flag M5)</b>",
+                f"Tren naik kuat sedang istirahat rapat di area <b>{base_low:.2f}–{base_high:.2f}</b> "
+                f"(lebar {base_range:.2f} poin) dan EMA 9 sudah menyusul. "
+                f"Pantau breakout solid di atas <b>{base_high:.2f}</b> (batal jika jebol {base_low:.2f}).",
+                "buy",
+            )
+        return (
+            "🏁 <b>PRE-ALERT STRUKTUR ISTIRAHAT SELL (Bear Flag M5)</b>",
+            f"Tren turun kuat sedang istirahat rapat di area <b>{base_low:.2f}–{base_high:.2f}</b> "
+            f"(lebar {base_range:.2f} poin) dan EMA 9 sudah menyusul. "
+            f"Pantau breakout solid di bawah <b>{base_low:.2f}</b> (batal jika tembus {base_high:.2f}).",
+            "sell",
+        )
+
+    return None
+
+
 # ==================== DETEKSI SINYAL SAR M5 ====================
 
-def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float):
+def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
     """
     Deteksi:
     1. SAR RESMI BERUBAH (titik pertama muncul di sisi berlawanan)
@@ -435,6 +598,11 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float):
 
     # A. SAR saat ini masih SELL (di atas), harga mendekati Next SAR -> AKAN BERUBAH KE BUY
     if not curr_bull:
+        # Tahan Pre-Alert SAR lawan arah jika Bear Flag masih aktif bertahan
+        if active_flag is not None and active_flag[0] == "sell":
+            print("Pre-Alert SAR BUY ditahan: struktur Bear Flag masih aktif.")
+            return None
+
         dist_to_flip = next_sar - curr["close"]
         prev_dist = curr["psar"] - prev1["close"]
         approaching = (
@@ -443,7 +611,6 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float):
             or (dist_to_flip < prev_dist)
         )
 
-        # Cegah spam jika candle sebelumnya sudah memicu Pre-Alert yang sama
         prev1_already_pre = (
             (not prev1_bull)
             and (0 < prev_dist <= prev1_pre_limit)
@@ -464,6 +631,11 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float):
 
     # B. SAR saat ini masih BUY (di bawah), harga mendekati Next SAR -> AKAN BERUBAH KE SELL
     if curr_bull:
+        # Tahan Pre-Alert SAR lawan arah jika Bull Flag masih aktif bertahan
+        if active_flag is not None and active_flag[0] == "buy":
+            print("Pre-Alert SAR SELL ditahan: struktur Bull Flag masih aktif.")
+            return None
+
         dist_to_flip = curr["close"] - next_sar
         prev_dist = prev1["close"] - curr["psar"]
         approaching = (
@@ -517,11 +689,22 @@ def main():
     curr = df.iloc[-1]
 
     sideways, sw_reason = is_sideways_m5(df)
-    signal = detect_sar_m5_signal(df, next_sar)
+    active_flag = _check_flag_setup(df) if not sideways else None
+
+    # Prioritaskan sinyal Struktur Istirahat (Bull/Bear Flag), lalu sinyal SAR M5
+    signal = detect_rest_structure_m5(df)
+    if signal is None:
+        signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag)
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
     dist_next = abs(curr["close"] - next_sar)
+
+    if active_flag is not None:
+        flag_label = "Bull Flag" if active_flag[0] == "buy" else "Bear Flag"
+        flag_text = f"🏁 Aktif ({flag_label} {active_flag[2]:.2f}–{active_flag[1]:.2f})"
+    else:
+        flag_text = "Tidak ada"
 
     if signal:
         title, detail, _ = signal
@@ -534,31 +717,33 @@ def main():
             f"Level Flip SAR Berikutnya: <b>{next_sar:.2f}</b> (jarak {dist_next:.2f} poin)\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f}\n"
+            f"Struktur Istirahat: {flag_text}\n"
             f"Filter Sideways: ✅ LOLOS (Pasar Aktif)\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
-        print("Sinyal SAR M5 terkirim:", title)
+        print("Sinyal M5 terkirim:", title)
         return
 
     if TEST_MODE:
         sw_text = f"⛔ SIDEWAYS ({sw_reason})" if sideways else "✅ TIDAK SIDEWAYS (Pasar Aktif)"
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (Parabolic SAR)</b>\n"
-            f"Tidak ada sinyal perubahan SAR pada candle M5 terbaru.\n\n"
+            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Flag)</b>\n"
+            f"Tidak ada sinyal SAR maupun Struktur Istirahat pada candle M5 terbaru.\n\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"Level Flip SAR Berikutnya: <b>{next_sar:.2f}</b> (jarak {dist_next:.2f} poin)\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f}\n"
+            f"Struktur Istirahat: {flag_text}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
         print("Test mode terkirim.")
     else:
-        print(f"Tidak ada sinyal M5. Sideways={sideways} ({sw_reason})")
+        print(f"Tidak ada sinyal M5. Sideways={sideways} ({sw_reason}) | Flag={flag_text}")
 
 
 if __name__ == "__main__":
