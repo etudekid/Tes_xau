@@ -662,6 +662,80 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
     return None
 
 
+# ==================== EVALUASI RISIKO KOREKSI ENTRI ====================
+
+def assess_entry_pullback_risk(df: pd.DataFrame, direction: str) -> str:
+    """Klasifikasi apakah sinyal rawan koreksi dalam, koreksi tipis, atau langsung bisa masuk."""
+    curr = df.iloc[-1]
+    atr = curr["atr"]
+    if pd.isna(atr) or atr <= 0:
+        atr = 1.0
+
+    candle_range = float(curr["high"] - curr["low"])
+    dist_sar = abs(float(curr["close"] - curr["psar"]))
+
+    if direction == "buy":
+        aligned_3ema = curr["ema9"] > curr["ema21"] > curr["ema50"]
+        against_3ema = curr["ema9"] < curr["ema21"] < curr["ema50"]
+        dist_ema9 = float(curr["close"] - curr["ema9"])
+        near_ema21_wall = (
+            curr["ema21"] > curr["ema9"]
+            and curr["high"] >= (curr["ema21"] - 0.35 * atr)
+            and curr["close"] <= (curr["ema21"] + 0.35 * atr)
+        )
+        near_ema50_wall = (
+            curr["ema50"] > curr["ema9"]
+            and curr["high"] >= (curr["ema50"] - 0.35 * atr)
+            and curr["close"] <= (curr["ema50"] + 0.35 * atr)
+        )
+        blocked_by_ema = near_ema21_wall or near_ema50_wall or (curr["close"] < curr["ema21"])
+    else:
+        aligned_3ema = curr["ema9"] < curr["ema21"] < curr["ema50"]
+        against_3ema = curr["ema9"] > curr["ema21"] > curr["ema50"]
+        dist_ema9 = float(curr["ema9"] - curr["close"])
+        near_ema21_wall = (
+            curr["ema21"] < curr["ema9"]
+            and curr["low"] <= (curr["ema21"] + 0.35 * atr)
+            and curr["close"] >= (curr["ema21"] - 0.35 * atr)
+        )
+        near_ema50_wall = (
+            curr["ema50"] < curr["ema9"]
+            and curr["low"] <= (curr["ema50"] + 0.35 * atr)
+            and curr["close"] >= (curr["ema50"] - 0.35 * atr)
+        )
+        blocked_by_ema = near_ema21_wall or near_ema50_wall or (curr["close"] > curr["ema21"])
+
+    overextended = (dist_ema9 >= max(3.5, 0.80 * atr)) or (candle_range >= max(6.0, 1.55 * atr))
+    sar_too_far = dist_sar >= max(10.0, 1.90 * atr)
+
+    reasons = []
+    if against_3ema:
+        reasons.append("melawan 3 EMA")
+    if blocked_by_ema:
+        reasons.append("terhalang EMA 21/50")
+    if overextended:
+        reasons.append("candle melar/jauh dari EMA 9")
+    if sar_too_far:
+        reasons.append("jarak SAR lebar")
+
+    # 1. RAWAN KOREKSI DALAM
+    if (against_3ema and (blocked_by_ema or overextended or sar_too_far)) or (
+        blocked_by_ema and (overextended or sar_too_far)
+    ):
+        reason_str = ", ".join(reasons)
+        return f"🔴 <b>RAWAN KOREKSI DALAM</b> — Jangan kejar, tunggu pullback ({reason_str})"
+
+    # 2. LANGSUNG BISA MASUK
+    if aligned_3ema and (not blocked_by_ema) and (not overextended) and (not sar_too_far):
+        return "🟢 <b>LANGSUNG BISA MASUK</b> — Searah 3 EMA, ruang lega &amp; jarak EMA 9 masih rapat"
+
+    # 3. POTENSI KOREKSI TIPIS
+    if not reasons:
+        reasons.append("3 EMA masih masa transisi")
+    reason_str = ", ".join(reasons)
+    return f"🟡 <b>POTENSI KOREKSI TIPIS</b> — Tunggu retest singkat ke EMA 9 / cicil ({reason_str})"
+
+
 # ==================== TELEGRAM & MAIN ====================
 
 def send_telegram(message: str):
@@ -695,7 +769,6 @@ def main():
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
-    dist_next = abs(curr["close"] - next_sar)
 
     if active_flag is not None:
         flag_label = "Bull Flag" if active_flag[0] == "buy" else "Bear Flag"
@@ -707,15 +780,16 @@ def main():
     sw_banner = f"⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b> ({sw_reason})\n" if sideways else ""
 
     if signal:
-        title, detail, _ = signal
+        title, detail, direction = signal
+        entry_note = assess_entry_pullback_risk(df, direction)
         msg = (
             f"{title}\n"
             f"{sw_banner}"
             f"{detail}\n\n"
+            f"Saran Entri: {entry_note}\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
-            f"Level Flip SAR Berikutnya: <b>{next_sar:.2f}</b> (jarak {dist_next:.2f} poin)\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f}\n"
             f"Struktur Istirahat: {flag_text}\n"
@@ -733,7 +807,6 @@ def main():
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
-            f"Level Flip SAR Berikutnya: <b>{next_sar:.2f}</b> (jarak {dist_next:.2f} poin)\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f}\n"
             f"Struktur Istirahat: {flag_text}\n"
