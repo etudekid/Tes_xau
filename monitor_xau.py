@@ -710,8 +710,20 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     body = abs(float(curr["close"] - curr["open"]))
     body_ratio = (body / candle_range) if candle_range > 0 else 0.0
     dist_sar = abs(float(curr["close"] - curr["psar"]))
+    sar_ratio = dist_sar / atr
     ema_spread = abs(float(curr["ema9"] - curr["ema50"]))
     dir_word = "NAIK" if direction == "buy" else "TURUN"
+
+    # Hitung jumlah candle searah berturut-turut (termasuk candle Titik ke-1) untuk cek kelelahan
+    consec_same = 0
+    for idx in range(len(df) - 1, max(-1, len(df) - 9), -1):
+        bar = df.iloc[idx]
+        if direction == "buy" and bar["close"] >= bar["open"]:
+            consec_same += 1
+        elif direction == "sell" and bar["close"] <= bar["open"]:
+            consec_same += 1
+        else:
+            break
 
     if direction == "buy":
         same_color = curr["close"] > curr["open"]
@@ -773,6 +785,12 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         no_entry_reasons.append(f"ekor penolakan ekstrem ({wick_ratio * 100:.0f}%)")
     if size_ratio >= 2.20:
         no_entry_reasons.append(f"spike candle 1 terlalu ekstrem ({candle_range:.2f} poin)")
+    if (consec_same >= 4 and (sar_ratio >= 2.80 or ext_ratio >= 0.80)) or (
+        sar_ratio >= 3.50 and ext_ratio >= 0.80
+    ):
+        no_entry_reasons.append(
+            f"kelelahan {consec_same} candle searah &amp; jarak SAR {dist_sar:.2f} poin ({sar_ratio:.1f}x ATR)"
+        )
     if against_3ema and hit_wall_dead and (overextended or sar_far):
         no_entry_reasons.append("lawan 3 EMA, candle melar &amp; mentok tembok EMA 21/50")
     elif overextended and sar_far and against_3ema:
@@ -797,7 +815,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     else:
         notes.append("EMA transisi")
 
-    if wick_ratio <= 0.12 and body_ratio >= 0.65:
+    if wick_ratio <= 0.12 and body_ratio >= 0.65 and not overextended:
         mult *= 0.50
         notes.append("tutup solid")
     elif wick_ratio <= 0.25:
@@ -836,6 +854,10 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         mult *= 1.25
         notes.append("mendekati EMA 21/50")
 
+    if consec_same >= 4:
+        mult *= 1.40
+        notes.append(f"{consec_same} candle searah")
+
     if sideways:
         mult *= 1.20
 
@@ -862,6 +884,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         f"🔴 <b>KOREKSI DALAM (&gt; 2,5 poin)</b> — "
         f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
     )
+        
 
 
 # ==================== TELEGRAM & MAIN ====================
