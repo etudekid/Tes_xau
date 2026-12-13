@@ -662,78 +662,206 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
     return None
 
 
-# ==================== EVALUASI RISIKO KOREKSI ENTRI ====================
+# ==================== EVALUASI POTENSI TITIK KE-2 SAR ====================
 
-def assess_entry_pullback_risk(df: pd.DataFrame, direction: str) -> str:
-    """Klasifikasi apakah sinyal rawan koreksi dalam, koreksi tipis, atau langsung bisa masuk."""
+def _historical_dot2_pullback_ratio(df: pd.DataFrame) -> float:
+    """Hitung median rasio koreksi (poin / ATR) di candle Titik ke-2 dari riwayat flip SAR terbaru."""
+    if len(df) < 30:
+        return 0.28
+
+    bulls = df["psar_bull"].tolist()
+    opens = df["open"].tolist()
+    highs = df["high"].tolist()
+    lows = df["low"].tolist()
+    atrs = df["atr"].tolist()
+
+    ratios = []
+    for i in range(15, len(df) - 1):
+        if bulls[i] != bulls[i - 1]:
+            bar_atr = atrs[i]
+            if pd.isna(bar_atr) or bar_atr <= 0:
+                continue
+            if bulls[i]:  # Flip ke BUY -> koreksi Titik ke-2 diukur turun dari open
+                pb = max(0.0, opens[i + 1] - lows[i + 1])
+            else:         # Flip ke SELL -> koreksi Titik ke-2 diukur naik dari open
+                pb = max(0.0, highs[i + 1] - opens[i + 1])
+            ratios.append(pb / bar_atr)
+
+    if len(ratios) < 4:
+        return 0.28
+
+    med = float(pd.Series(ratios).median())
+    return max(0.15, min(0.55, med))
+
+
+def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool = False) -> str:
+    """
+    Klasifikasi potensi pergerakan di Titik SAR ke-2 (khusus saat Titik ke-1 baru tutup):
+    1. Langsung lanjut (0 - 0.49 poin)
+    2. Koreksi dulu sedikit (0.5 - 1.49 poin)
+    3. Koreksi sedang (1.5 - 2.5 poin)
+    4. Koreksi dalam (> 2.5 poin)
+    5. Jangan masuk
+    """
     curr = df.iloc[-1]
-    atr = curr["atr"]
-    if pd.isna(atr) or atr <= 0:
-        atr = 1.0
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
 
     candle_range = float(curr["high"] - curr["low"])
+    body = abs(float(curr["close"] - curr["open"]))
+    body_ratio = (body / candle_range) if candle_range > 0 else 0.0
     dist_sar = abs(float(curr["close"] - curr["psar"]))
+    ema_spread = abs(float(curr["ema9"] - curr["ema50"]))
+    dir_word = "NAIK" if direction == "buy" else "TURUN"
 
     if direction == "buy":
+        same_color = curr["close"] > curr["open"]
+        lead_wick = float(curr["high"] - max(curr["open"], curr["close"]))
+        dist_ema9 = max(0.0, float(curr["close"] - curr["ema9"]))
         aligned_3ema = curr["ema9"] > curr["ema21"] > curr["ema50"]
-        against_3ema = curr["ema9"] < curr["ema21"] < curr["ema50"]
-        dist_ema9 = float(curr["close"] - curr["ema9"])
-        near_ema21_wall = (
-            curr["ema21"] > curr["ema9"]
-            and curr["high"] >= (curr["ema21"] - 0.35 * atr)
-            and curr["close"] <= (curr["ema21"] + 0.35 * atr)
+        against_3ema = (curr["ema9"] < curr["ema21"] < curr["ema50"]) and (
+            ema_spread >= max(2.5, 0.80 * atr)
         )
-        near_ema50_wall = (
-            curr["ema50"] > curr["ema9"]
-            and curr["high"] >= (curr["ema50"] - 0.35 * atr)
-            and curr["close"] <= (curr["ema50"] + 0.35 * atr)
+        wall_21_dead = (
+            curr["ema21"] >= curr["open"]
+            and (curr["ema21"] - curr["close"]) >= -0.15 * atr
+            and (curr["ema21"] - curr["close"]) <= 0.35 * atr
         )
-        blocked_by_ema = near_ema21_wall or near_ema50_wall or (curr["close"] < curr["ema21"])
+        wall_50_dead = (
+            curr["ema50"] >= curr["open"]
+            and (curr["ema50"] - curr["close"]) >= -0.15 * atr
+            and (curr["ema50"] - curr["close"]) <= 0.35 * atr
+        )
+        near_wall = (
+            (curr["ema21"] > curr["close"] and 0.35 * atr < (curr["ema21"] - curr["close"]) <= 0.85 * atr)
+            or (curr["ema50"] > curr["close"] and 0.35 * atr < (curr["ema50"] - curr["close"]) <= 0.85 * atr)
+        )
     else:
+        same_color = curr["close"] < curr["open"]
+        lead_wick = float(min(curr["open"], curr["close"]) - curr["low"])
+        dist_ema9 = max(0.0, float(curr["ema9"] - curr["close"]))
         aligned_3ema = curr["ema9"] < curr["ema21"] < curr["ema50"]
-        against_3ema = curr["ema9"] > curr["ema21"] > curr["ema50"]
-        dist_ema9 = float(curr["ema9"] - curr["close"])
-        near_ema21_wall = (
-            curr["ema21"] < curr["ema9"]
-            and curr["low"] <= (curr["ema21"] + 0.35 * atr)
-            and curr["close"] >= (curr["ema21"] - 0.35 * atr)
+        against_3ema = (curr["ema9"] > curr["ema21"] > curr["ema50"]) and (
+            ema_spread >= max(2.5, 0.80 * atr)
         )
-        near_ema50_wall = (
-            curr["ema50"] < curr["ema9"]
-            and curr["low"] <= (curr["ema50"] + 0.35 * atr)
-            and curr["close"] >= (curr["ema50"] - 0.35 * atr)
+        wall_21_dead = (
+            curr["ema21"] <= curr["open"]
+            and (curr["close"] - curr["ema21"]) >= -0.15 * atr
+            and (curr["close"] - curr["ema21"]) <= 0.35 * atr
         )
-        blocked_by_ema = near_ema21_wall or near_ema50_wall or (curr["close"] > curr["ema21"])
+        wall_50_dead = (
+            curr["ema50"] <= curr["open"]
+            and (curr["close"] - curr["ema50"]) >= -0.15 * atr
+            and (curr["close"] - curr["ema50"]) <= 0.35 * atr
+        )
+        near_wall = (
+            (curr["ema21"] < curr["close"] and 0.35 * atr < (curr["close"] - curr["ema21"]) <= 0.85 * atr)
+            or (curr["ema50"] < curr["close"] and 0.35 * atr < (curr["close"] - curr["ema50"]) <= 0.85 * atr)
+        )
 
-    overextended = (dist_ema9 >= max(3.5, 0.80 * atr)) or (candle_range >= max(6.0, 1.55 * atr))
-    sar_too_far = dist_sar >= max(10.0, 1.90 * atr)
+    hit_wall_dead = wall_21_dead or wall_50_dead
+    wick_ratio = (lead_wick / candle_range) if candle_range > 0 else 0.0
+    ext_ratio = dist_ema9 / atr
+    size_ratio = candle_range / atr
+    sar_far = dist_sar >= max(10.0, 1.90 * atr)
+    overextended = (ext_ratio >= 0.80) or (size_ratio >= 1.55)
 
-    reasons = []
-    if against_3ema:
-        reasons.append("melawan 3 EMA")
-    if blocked_by_ema:
-        reasons.append("terhalang EMA 21/50")
-    if overextended:
-        reasons.append("candle melar/jauh dari EMA 9")
-    if sar_too_far:
-        reasons.append("jarak SAR lebar")
+    # ---------- 1. CEK SYARAT VETO: JANGAN MASUK ----------
+    no_entry_reasons = []
+    if not same_color:
+        no_entry_reasons.append("candle 1 berlawanan warna dengan arah SAR")
+    if wick_ratio >= 0.48:
+        no_entry_reasons.append(f"ekor penolakan ekstrem ({wick_ratio * 100:.0f}%)")
+    if size_ratio >= 2.20:
+        no_entry_reasons.append(f"spike candle 1 terlalu ekstrem ({candle_range:.2f} poin)")
+    if against_3ema and hit_wall_dead and (overextended or sar_far):
+        no_entry_reasons.append("lawan 3 EMA, candle melar &amp; mentok tembok EMA 21/50")
+    elif overextended and sar_far and against_3ema:
+        no_entry_reasons.append("candle 1 habis tenaga melawan 3 EMA &amp; jarak SAR terlalu lebar")
+    if sideways and body_ratio < 0.25:
+        no_entry_reasons.append("sideways dengan candle 1 ragu/doji")
 
-    # 1. RAWAN KOREKSI DALAM
-    if (against_3ema and (blocked_by_ema or overextended or sar_too_far)) or (
-        blocked_by_ema and (overextended or sar_too_far)
-    ):
-        reason_str = ", ".join(reasons)
-        return f"🔴 <b>RAWAN KOREKSI DALAM</b> — Jangan kejar, tunggu pullback ({reason_str})"
+    if no_entry_reasons:
+        return f"⛔ <b>JANGAN MASUK</b> — {', '.join(no_entry_reasons)}"
 
-    # 2. LANGSUNG BISA MASUK
-    if aligned_3ema and (not blocked_by_ema) and (not overextended) and (not sar_too_far):
-        return "🟢 <b>LANGSUNG BISA MASUK</b> — Searah 3 EMA, ruang lega &amp; jarak EMA 9 masih rapat"
+    # ---------- 2. ESTIMASI POIN KOREKSI DI TITIK KE-2 ----------
+    base_ratio = _historical_dot2_pullback_ratio(df)
+    mult = 1.0
+    notes = []
 
-    # 3. POTENSI KOREKSI TIPIS
-    if not reasons:
-        reasons.append("3 EMA masih masa transisi")
-    reason_str = ", ".join(reasons)
-    return f"🟡 <b>POTENSI KOREKSI TIPIS</b> — Tunggu retest singkat ke EMA 9 / cicil ({reason_str})"
+    if aligned_3ema:
+        mult *= 0.55
+        notes.append("searah 3 EMA")
+    elif against_3ema:
+        mult *= 1.45
+        notes.append("lawan 3 EMA")
+    else:
+        notes.append("EMA transisi")
+
+    if wick_ratio <= 0.12 and body_ratio >= 0.65:
+        mult *= 0.50
+        notes.append("tutup solid")
+    elif wick_ratio <= 0.25:
+        mult *= 0.85
+    elif wick_ratio < 0.38:
+        mult *= 1.25
+        notes.append("ada ekor sedang")
+    else:
+        mult *= 1.75
+        notes.append("ekor penolakan cukup panjang")
+
+    if ext_ratio <= 0.40:
+        mult *= 0.85
+    elif ext_ratio <= 0.75:
+        mult *= 1.05
+    elif ext_ratio <= 1.15:
+        mult *= 1.45
+        notes.append("agak jauh dari EMA 9")
+    else:
+        mult *= 1.90
+        notes.append("sangat melar dari EMA 9")
+
+    if size_ratio <= 1.10:
+        mult *= 0.90
+    elif size_ratio <= 1.50:
+        mult *= 1.25
+        notes.append("candle 1 agak panjang")
+    else:
+        mult *= 1.65
+        notes.append("candle 1 terlalu panjang")
+
+    if hit_wall_dead:
+        mult *= 1.65
+        notes.append("dekat tembok EMA 21/50")
+    elif near_wall:
+        mult *= 1.25
+        notes.append("mendekati EMA 21/50")
+
+    if sideways:
+        mult *= 1.20
+
+    est_pb = round(max(0.0, atr * base_ratio * mult), 2)
+    note_str = ", ".join(notes[:3])
+
+    # ---------- 3. MAPPING KE 4 KATEGORI KOREKSI ----------
+    if est_pb < 0.50:
+        return (
+            f"🟢 <b>LANGSUNG LANJUT {dir_word} (0 – 0,49 poin)</b> — "
+            f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
+        )
+    if est_pb < 1.50:
+        return (
+            f"🟡 <b>KOREKSI DULU SEDIKIT (0,5 – 1,49 poin)</b> — "
+            f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
+        )
+    if est_pb <= 2.50:
+        return (
+            f"🟠 <b>KOREKSI SEDANG (1,5 – 2,5 poin)</b> — "
+            f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
+        )
+    return (
+        f"🔴 <b>KOREKSI DALAM (&gt; 2,5 poin)</b> — "
+        f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
+    )
 
 
 # ==================== TELEGRAM & MAIN ====================
@@ -781,12 +909,12 @@ def main():
 
     if signal:
         title, detail, direction = signal
-        entry_note = assess_entry_pullback_risk(df, direction)
+        dot2_note = assess_dot2_sar_potential(df, direction, sideways=sideways)
         msg = (
             f"{title}\n"
             f"{sw_banner}"
             f"{detail}\n\n"
-            f"Saran Entri: {entry_note}\n"
+            f"Potensi Titik ke-2 SAR: {dot2_note}\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
@@ -801,9 +929,12 @@ def main():
         return
 
     if TEST_MODE:
+        curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
+        sample_dot2 = assess_dot2_sar_potential(df, curr_dir, sideways=sideways)
         msg = (
             f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Flag)</b>\n"
             f"Tidak ada sinyal SAR maupun Struktur Istirahat pada candle M5 terbaru.\n\n"
+            f"Simulasi Potensi Titik ke-2 ({curr_dir.upper()}): {sample_dot2}\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
@@ -821,3 +952,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+ 
