@@ -694,6 +694,45 @@ def _historical_dot2_pullback_ratio(df: pd.DataFrame) -> float:
     return max(0.15, min(0.55, med))
 
 
+def _get_target_ema_text(curr, direction: str, est_pb: float) -> str:
+    """Cari level EMA terdekat di arah koreksi sebagai area tunggu entri."""
+    close_px = float(curr["close"])
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+
+    if direction == "buy":
+        # Koreksi BUY turun ke bawah -> cari EMA di bawah harga Close
+        below = [
+            (name, val)
+            for name, val in [("EMA 9", ema9), ("EMA 21", ema21), ("EMA 50", ema50)]
+            if val <= close_px
+        ]
+        if not below:
+            return f"EMA 9 ({ema9:.2f})"
+        below.sort(key=lambda x: x[1], reverse=True)
+        first_name, first_val = below[0]
+        if len(below) > 1 and est_pb > ((close_px - first_val) + 0.50):
+            sec_name, sec_val = below[1]
+            return f"{first_name} ({first_val:.2f}) / {sec_name} ({sec_val:.2f})"
+        return f"{first_name} ({first_val:.2f})"
+
+    # Koreksi SELL naik ke atas -> cari EMA di atas harga Close
+    above = [
+        (name, val)
+        for name, val in [("EMA 9", ema9), ("EMA 21", ema21), ("EMA 50", ema50)]
+        if val >= close_px
+    ]
+    if not above:
+        return f"EMA 9 ({ema9:.2f})"
+    above.sort(key=lambda x: x[1])
+    first_name, first_val = above[0]
+    if len(above) > 1 and est_pb > ((first_val - close_px) + 0.50):
+        sec_name, sec_val = above[1]
+        return f"{first_name} ({first_val:.2f}) / {sec_name} ({sec_val:.2f})"
+    return f"{first_name} ({first_val:.2f})"
+
+
 def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool = False) -> str:
     """
     Klasifikasi potensi pergerakan di Titik SAR ke-2 (khusus saat Titik ke-1 baru tutup):
@@ -712,6 +751,8 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     dist_sar = abs(float(curr["close"] - curr["psar"]))
     sar_ratio = dist_sar / atr
     ema_spread = abs(float(curr["ema9"] - curr["ema50"]))
+    ema9_21_gap = abs(float(curr["ema9"] - curr["ema21"]))
+    ema_gap_ok = (not sideways) and (ema9_21_gap >= max(0.60, 0.25 * atr))
     dir_word = "NAIK" if direction == "buy" else "TURUN"
 
     # Hitung jumlah candle searah berturut-turut (termasuk candle Titik ke-1) untuk cek kelelahan
@@ -729,7 +770,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         same_color = curr["close"] > curr["open"]
         lead_wick = float(curr["high"] - max(curr["open"], curr["close"]))
         dist_ema9 = max(0.0, float(curr["close"] - curr["ema9"]))
-        aligned_3ema = curr["ema9"] > curr["ema21"] > curr["ema50"]
+        aligned_3ema = (curr["ema9"] > curr["ema21"] > curr["ema50"]) and ema_gap_ok
         against_3ema = (curr["ema9"] < curr["ema21"] < curr["ema50"]) and (
             ema_spread >= max(2.5, 0.80 * atr)
         )
@@ -751,7 +792,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         same_color = curr["close"] < curr["open"]
         lead_wick = float(min(curr["open"], curr["close"]) - curr["low"])
         dist_ema9 = max(0.0, float(curr["ema9"] - curr["close"]))
-        aligned_3ema = curr["ema9"] < curr["ema21"] < curr["ema50"]
+        aligned_3ema = (curr["ema9"] < curr["ema21"] < curr["ema50"]) and ema_gap_ok
         against_3ema = (curr["ema9"] > curr["ema21"] > curr["ema50"]) and (
             ema_spread >= max(2.5, 0.80 * atr)
         )
@@ -785,7 +826,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         no_entry_reasons.append(f"ekor penolakan ekstrem ({wick_ratio * 100:.0f}%)")
     if size_ratio >= 2.20:
         no_entry_reasons.append(f"spike candle 1 terlalu ekstrem ({candle_range:.2f} poin)")
-    if (consec_same >= 4 and (sar_ratio >= 2.80 or ext_ratio >= 0.80)) or (
+    if (consec_same >= 4 and sar_ratio >= 2.80 and ext_ratio >= 0.80) or (
         sar_ratio >= 3.50 and ext_ratio >= 0.80
     ):
         no_entry_reasons.append(
@@ -863,27 +904,28 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
 
     est_pb = round(max(0.0, atr * base_ratio * mult), 2)
     note_str = ", ".join(notes[:3])
+    target_ema = _get_target_ema_text(curr, direction, est_pb)
 
     # ---------- 3. MAPPING KE 4 KATEGORI KOREKSI ----------
     if est_pb < 0.50:
         return (
             f"🟢 <b>LANGSUNG LANJUT {dir_word} (0 – 0,49 poin)</b> — "
-            f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
+            f"Bisa langsung masuk | Est. ~{est_pb:.2f} poin ({note_str})"
         )
     if est_pb < 1.50:
         return (
             f"🟡 <b>KOREKSI DULU SEDIKIT (0,5 – 1,49 poin)</b> — "
-            f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
+            f"Tunggu di <b>{target_ema}</b> | Est. ~{est_pb:.2f} poin ({note_str})"
         )
     if est_pb <= 2.50:
         return (
             f"🟠 <b>KOREKSI SEDANG (1,5 – 2,5 poin)</b> — "
-            f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
+            f"Tunggu di <b>{target_ema}</b> | Est. ~{est_pb:.2f} poin ({note_str})"
         )
     return (
         f"🔴 <b>KOREKSI DALAM (&gt; 2,5 poin)</b> — "
-        f"Est. koreksi ~{est_pb:.2f} poin ({note_str})"
-    )
+        f"Tunggu di <b>{target_ema}</b> | Est. ~{est_pb:.2f} poin ({note_str})"
+        )
         
 
 
