@@ -1111,20 +1111,65 @@ def _is_ema9_pullback_bar(df: pd.DataFrame, idx: int) -> tuple[bool, str, int]:
     return False, "", dot_num
 
 
-def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool = False):
+def _has_clean_ema21_separation(df_slice: pd.DataFrame, direction: str) -> bool:
+    """Cek apakah 3 candle terakhir bersih di satu sisi EMA 21 & EMA 21 melengkung searah tren."""
+    if len(df_slice) < 4:
+        return False
+
+    recent3 = df_slice.iloc[-3:]
+    e1 = float(df_slice.iloc[-1]["ema21"])
+    e2 = float(df_slice.iloc[-2]["ema21"])
+    e3 = float(df_slice.iloc[-3]["ema21"])
+
+    if direction == "sell":
+        clean_side = all(float(row["high"]) < float(row["ema21"]) for _, row in recent3.iterrows())
+        sloping = (e1 < e2) and (e2 < e3)
+        return clean_side and sloping
+
+    clean_side = all(float(row["low"]) > float(row["ema21"]) for _, row in recent3.iterrows())
+    sloping = (e1 > e2) and (e2 > e3)
+    return clean_side and sloping
+
+
+def _can_trigger_ema9_pullback(
+    df_slice: pd.DataFrame, sideways: bool, sw_reason: str
+) -> tuple[bool, str, int]:
+    """Cek syarat Pantulan EMA 9 termasuk pelonggaran jika 3 candle sudah bersih di luar EMA 21."""
+    curr_idx = len(df_slice) - 1
+    ok, direction, dot_num = _is_ema9_pullback_bar(df_slice, curr_idx)
+    if not ok:
+        return False, "", dot_num
+
+    if sideways:
+        adx = float(df_slice.iloc[-1]["adx"]) if not pd.isna(df_slice.iloc[-1]["adx"]) else 0.0
+        ema21_clean = _has_clean_ema21_separation(df_slice, direction)
+        allow_override = ema21_clean and (("EMA 21" in sw_reason) or (adx >= 18.0))
+        if not allow_override:
+            return False, "", dot_num
+
+    return True, direction, dot_num
+
+
+def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool = False, sw_reason: str = ""):
     """Deteksi pantulan lanjutan di EMA 9 searah tren SAR (Titik ke-2 s/d ke-6)."""
-    if sideways or len(df) < 15:
+    if len(df) < 15:
         return None
 
-    curr_idx = len(df) - 1
-    ok, direction, dot_num = _is_ema9_pullback_bar(df, curr_idx)
+    ok, direction, dot_num = _can_trigger_ema9_pullback(df, sideways, sw_reason)
     if not ok:
         return None
 
     # Anti-spam: jangan kirim ulang jika candle sebelumnya di siklus SAR yang sama sudah memicu
-    start_check = max(2, curr_idx - (dot_num - 2))
+    curr_idx = len(df) - 1
+    start_check = max(14, curr_idx - (dot_num - 2))
     for prev_idx in range(curr_idx - 1, start_check - 1, -1):
-        prev_ok, _, _ = _is_ema9_pullback_bar(df, prev_idx)
+        prev_df = df.iloc[: prev_idx + 1]
+        prev_sw, prev_sw_reason = is_sideways_m5(prev_df)
+        if prev_sw:
+            prev_bo, _ = _is_clean_breakout_from_sideways(prev_df)
+            if prev_bo:
+                prev_sw = False
+        prev_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_sw, prev_sw_reason)
         if prev_ok:
             return None
 
@@ -1173,7 +1218,10 @@ def main():
     if signal is None:
         signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag)
     if signal is None:
-        signal = detect_ema9_pullback_m5(df, sideways=sideways)
+        signal = detect_ema9_pullback_m5(df, sideways=sideways, sw_reason=sw_reason)
+        if signal is not None and sideways:
+            sideways = False
+            breakout_note = "3 candle bersih di luar EMA 21 & EMA 21 melengkung searah tren"
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
@@ -1243,4 +1291,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-            
