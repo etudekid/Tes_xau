@@ -911,7 +911,12 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         mult *= 1.75
         notes.append("ekor penolakan cukup panjang")
 
-    if ext_ratio <= 0.40:
+    hugging_ema9 = close_on_valid_side and (ext_ratio <= 0.12)
+
+    if hugging_ema9:
+        mult *= 0.45
+        notes.append("harga sudah di EMA 9")
+    elif ext_ratio <= 0.40:
         mult *= 0.85
     elif ext_ratio <= 0.75:
         mult *= 1.05
@@ -922,14 +927,15 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         mult *= 1.90
         notes.append("sangat melar dari EMA 9")
 
-    if size_ratio <= 1.10:
-        mult *= 0.90
-    elif size_ratio <= 1.50:
-        mult *= 1.25
-        notes.append("candle 1 agak panjang")
-    else:
-        mult *= 1.65
-        notes.append("candle 1 terlalu panjang")
+    if not hugging_ema9:
+        if size_ratio <= 1.10:
+            mult *= 0.90
+        elif size_ratio <= 1.50:
+            mult *= 1.25
+            notes.append("candle 1 agak panjang")
+        else:
+            mult *= 1.65
+            notes.append("candle 1 terlalu panjang")
 
     if hit_wall_dead:
         mult *= 1.65
@@ -948,6 +954,11 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     est_pb = round(max(0.0, atr * base_ratio * mult), 2)
     note_str = ", ".join(notes[:3])
     target_ema = _get_target_ema_text(curr, direction, est_pb)
+    action_text = (
+        f"Harga sudah di <b>EMA 9 ({curr['ema9']:.2f})</b> (pantau pantulan)"
+        if hugging_ema9
+        else f"Tunggu di <b>{target_ema}</b>"
+    )
 
     # ---------- 4. MAPPING KE 4 KATEGORI KOREKSI ----------
     if est_pb < 0.50:
@@ -958,17 +969,17 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     if est_pb < 1.50:
         return (
             f"🟡 <b>KOREKSI DULU SEDIKIT (0,5 – 1,49 poin)</b> — "
-            f"Tunggu di <b>{target_ema}</b> | Est. ~{est_pb:.2f} poin ({note_str})"
+            f"{action_text} | Est. ~{est_pb:.2f} poin ({note_str})"
         )
     if est_pb <= 2.50:
         return (
             f"🟠 <b>KOREKSI SEDANG (1,5 – 2,5 poin)</b> — "
-            f"Tunggu di <b>{target_ema}</b> | Est. ~{est_pb:.2f} poin ({note_str})"
+            f"{action_text} | Est. ~{est_pb:.2f} poin ({note_str})"
         )
     return (
         f"🔴 <b>KOREKSI DALAM (&gt; 2,5 poin)</b> — "
-        f"Tunggu di <b>{target_ema}</b> | Est. ~{est_pb:.2f} poin ({note_str})"
-        )
+        f"{action_text} | Est. ~{est_pb:.2f} poin ({note_str})"
+    )
 
 
 # ==================== TELEGRAM & MAIN ====================
