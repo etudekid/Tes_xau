@@ -950,7 +950,16 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     if sideways:
         mult *= 1.20
 
-    est_pb = round(max(0.0, atr * base_ratio * mult), 2)
+    if sar_ratio >= 2.80:
+        mult *= 1.35
+        notes.append("jarak SAR lebar")
+
+    raw_est = max(0.0, atr * base_ratio * mult)
+    ema9_gap = abs(float(curr["close"]) - float(curr["ema9"]))
+    if close_on_valid_side and (not hugging_ema9) and (raw_est >= 0.50 or ema9_gap >= 2.50):
+        raw_est = max(raw_est, ema9_gap)
+
+    est_pb = round(raw_est, 2)
     note_str = ", ".join(notes[:3])
     target_ema = _get_target_ema_text(curr, direction, est_pb)
     action_text = (
