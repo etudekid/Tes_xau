@@ -989,12 +989,46 @@ def format_candle_range_wib(dt_val: pd.Timestamp) -> str:
     return f"{dt_val.strftime('%d-%m-%Y %H:%M')}–{end_dt.strftime('%H:%M')} WIB"
 
 
+def _is_clean_breakout_from_sideways(df: pd.DataFrame) -> tuple[bool, str]:
+    """Cek apakah candle terakhir melakukan breakout solid keluar dari range 12 candle sebelumnya."""
+    if len(df) < 15:
+        return False, ""
+
+    curr = df.iloc[-1]
+    prev_box = df.iloc[-13:-1]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
+
+    candle_range = float(curr["high"] - curr["low"])
+    body = abs(float(curr["close"] - curr["open"]))
+    body_ratio = (body / candle_range) if candle_range > 0 else 0.0
+    if body_ratio < 0.55:
+        return False, ""
+
+    box_high = float(prev_box["high"].max())
+    box_low = float(prev_box["low"].min())
+    margin = max(0.80, 0.30 * atr)
+
+    if curr["close"] > curr["open"] and float(curr["close"]) >= (box_high + margin):
+        return True, f"Breakout NAIK tembus high sideways ({box_high:.2f})"
+    if curr["close"] < curr["open"] and float(curr["close"]) <= (box_low - margin):
+        return True, f"Breakout TURUN tembus low sideways ({box_low:.2f})"
+
+    return False, ""
+
+
 def main():
     df_raw = get_xau_data(interval=INTERVAL, outputsize=400)
     df, next_sar = add_indicators(df_raw)
     curr = df.iloc[-1]
 
     sideways, sw_reason = is_sideways_m5(df)
+    breakout_note = ""
+    if sideways:
+        is_bo, bo_reason = _is_clean_breakout_from_sideways(df)
+        if is_bo:
+            sideways = False
+            breakout_note = bo_reason
+
     active_flag = _check_flag_setup(df)
 
     # Prioritaskan sinyal Struktur Istirahat (Bull/Bear Flag), lalu sinyal SAR M5
@@ -1011,7 +1045,13 @@ def main():
     else:
         flag_text = "Tidak ada"
 
-    sw_text = f"⚠️ SEDANG SIDEWAYS ({sw_reason})" if sideways else "✅ TIDAK SIDEWAYS (Pasar Aktif)"
+    if sideways:
+        sw_text = f"⚠️ SEDANG SIDEWAYS ({sw_reason})"
+    elif breakout_note:
+        sw_text = f"✅ TIDAK SIDEWAYS ({breakout_note})"
+    else:
+        sw_text = "✅ TIDAK SIDEWAYS (Pasar Aktif)"
+
     sw_banner = f"⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b> ({sw_reason})\n" if sideways else ""
 
     if signal:
@@ -1059,4 +1099,3 @@ def main():
 
 if __name__ == "__main__":
     main()
- 
