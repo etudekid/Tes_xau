@@ -850,8 +850,14 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     soft_veto = []
     if not same_color:
         soft_veto.append("candle 1 berlawanan warna dengan arah SAR")
-    if wick_ratio >= 0.48:
+    if aligned_3ema and same_color:
+        wick_veto = (wick_ratio >= 0.65) or (wick_ratio >= 0.55 and lead_wick >= 0.60 * atr)
+    else:
+        wick_veto = wick_ratio >= 0.48
+
+    if wick_veto:
         soft_veto.append(f"ekor penolakan ekstrem ({wick_ratio * 100:.0f}%)")
+    
 
     is_ema9_retest = (
         (not severe_veto)
