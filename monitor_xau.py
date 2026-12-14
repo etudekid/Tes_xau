@@ -733,7 +733,7 @@ def _get_target_ema_text(curr, direction: str, est_pb: float) -> str:
     return f"{first_name} ({first_val:.2f})"
 
 
-    def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool = False) -> str:
+def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool = False) -> str:
     """
     Klasifikasi potensi pergerakan di Titik SAR ke-2 (khusus saat Titik ke-1 baru tutup):
     1. Langsung lanjut (0 - 0.49 poin)
