@@ -841,8 +841,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         )
     if against_3ema and hit_wall_dead and (overextended or sar_far):
         severe_veto.append("lawan 3 EMA, candle melar &amp; mentok tembok EMA 21/50")
-    elif overextended and sar_far and against_3ema:
-        severe_veto.append("candle 1 habis tenaga melawan 3 EMA &amp; jarak SAR terlalu lebar")
+        
     if sideways and body_ratio < 0.25:
         severe_veto.append("sideways dengan candle 1 ragu/doji")
 
