@@ -733,14 +733,15 @@ def _get_target_ema_text(curr, direction: str, est_pb: float) -> str:
     return f"{first_name} ({first_val:.2f})"
 
 
-def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool = False) -> str:
+    def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool = False) -> str:
     """
     Klasifikasi potensi pergerakan di Titik SAR ke-2 (khusus saat Titik ke-1 baru tutup):
     1. Langsung lanjut (0 - 0.49 poin)
     2. Koreksi dulu sedikit (0.5 - 1.49 poin)
     3. Koreksi sedang (1.5 - 2.5 poin)
     4. Koreksi dalam (> 2.5 poin)
-    5. Jangan masuk
+    5. Retest EMA 9 (pengecualian candle 1 jemput EMA 9)
+    6. Jangan masuk
     """
     curr = df.iloc[-1]
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
@@ -770,6 +771,11 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         same_color = curr["close"] > curr["open"]
         lead_wick = float(curr["high"] - max(curr["open"], curr["close"]))
         dist_ema9 = max(0.0, float(curr["close"] - curr["ema9"]))
+        close_on_valid_side = curr["close"] >= curr["ema9"]
+        ema21_ahead = curr["ema21"] > curr["ema9"]
+        room_ema21_ok = (not ema21_ahead) or ((curr["ema21"] - curr["ema9"]) >= 3.5)
+        room_ema50_ok = (curr["ema50"] <= curr["ema9"]) or ((curr["ema50"] - curr["ema9"]) >= 3.5)
+
         aligned_3ema = (curr["ema9"] > curr["ema21"] > curr["ema50"]) and ema_gap_ok
         against_3ema = (curr["ema9"] < curr["ema21"] < curr["ema50"]) and (
             ema_spread >= max(2.5, 0.80 * atr)
@@ -792,6 +798,11 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         same_color = curr["close"] < curr["open"]
         lead_wick = float(min(curr["open"], curr["close"]) - curr["low"])
         dist_ema9 = max(0.0, float(curr["ema9"] - curr["close"]))
+        close_on_valid_side = curr["close"] <= curr["ema9"]
+        ema21_ahead = curr["ema21"] < curr["ema9"]
+        room_ema21_ok = (not ema21_ahead) or ((curr["ema9"] - curr["ema21"]) >= 3.5)
+        room_ema50_ok = (curr["ema50"] >= curr["ema9"]) or ((curr["ema9"] - curr["ema50"]) >= 3.5)
+
         aligned_3ema = (curr["ema9"] < curr["ema21"] < curr["ema50"]) and ema_gap_ok
         against_3ema = (curr["ema9"] > curr["ema21"] > curr["ema50"]) and (
             ema_spread >= max(2.5, 0.80 * atr)
@@ -818,31 +829,57 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     sar_far = dist_sar >= max(10.0, 1.90 * atr)
     overextended = (ext_ratio >= 0.80) or (size_ratio >= 1.55)
 
-    # ---------- 1. CEK SYARAT VETO: JANGAN MASUK ----------
-    no_entry_reasons = []
-    if not same_color:
-        no_entry_reasons.append("candle 1 berlawanan warna dengan arah SAR")
-    if wick_ratio >= 0.48:
-        no_entry_reasons.append(f"ekor penolakan ekstrem ({wick_ratio * 100:.0f}%)")
+    # ---------- 1. CEK SYARAT VETO BERAT (TIDAK BISA DIKECUALIKAN) ----------
+    severe_veto = []
     if size_ratio >= 2.20:
-        no_entry_reasons.append(f"spike candle 1 terlalu ekstrem ({candle_range:.2f} poin)")
+        severe_veto.append(f"spike candle 1 terlalu ekstrem ({candle_range:.2f} poin)")
     if (consec_same >= 4 and sar_ratio >= 2.80 and ext_ratio >= 0.80) or (
         sar_ratio >= 3.50 and ext_ratio >= 0.80
     ):
-        no_entry_reasons.append(
+        severe_veto.append(
             f"kelelahan {consec_same} candle searah &amp; jarak SAR {dist_sar:.2f} poin ({sar_ratio:.1f}x ATR)"
         )
     if against_3ema and hit_wall_dead and (overextended or sar_far):
-        no_entry_reasons.append("lawan 3 EMA, candle melar &amp; mentok tembok EMA 21/50")
+        severe_veto.append("lawan 3 EMA, candle melar &amp; mentok tembok EMA 21/50")
     elif overextended and sar_far and against_3ema:
-        no_entry_reasons.append("candle 1 habis tenaga melawan 3 EMA &amp; jarak SAR terlalu lebar")
+        severe_veto.append("candle 1 habis tenaga melawan 3 EMA &amp; jarak SAR terlalu lebar")
     if sideways and body_ratio < 0.25:
-        no_entry_reasons.append("sideways dengan candle 1 ragu/doji")
+        severe_veto.append("sideways dengan candle 1 ragu/doji")
 
-    if no_entry_reasons:
-        return f"⛔ <b>JANGAN MASUK</b> — {', '.join(no_entry_reasons)}"
+    # ---------- 2. CEK VETO WARNA / EKOR + PENGECUALIAN JEMPUT EMA 9 ----------
+    soft_veto = []
+    if not same_color:
+        soft_veto.append("candle 1 berlawanan warna dengan arah SAR")
+    if wick_ratio >= 0.48:
+        soft_veto.append(f"ekor penolakan ekstrem ({wick_ratio * 100:.0f}%)")
 
-    # ---------- 2. ESTIMASI POIN KOREKSI DI TITIK KE-2 ----------
+    is_ema9_retest = (
+        (not severe_veto)
+        and bool(soft_veto)
+        and (not sideways)
+        and close_on_valid_side
+        and (dist_ema9 <= 0.35 * atr)
+        and room_ema21_ok
+        and room_ema50_ok
+        and (wick_ratio < 0.65)
+    )
+
+    if is_ema9_retest:
+        retest_notes = ["candle 1 jemput EMA 9"]
+        if ema21_ahead:
+            retest_notes.append(f"ruang ke EMA 21: {ema9_21_gap:.2f} poin")
+        if against_3ema:
+            retest_notes.append("waspada lawan 3 EMA")
+        return (
+            f"🟠 <b>RETEST EMA 9</b> — Tunggu pantulan di <b>EMA 9 ({curr['ema9']:.2f})</b> | "
+            f"({', '.join(retest_notes)})"
+        )
+
+    all_veto = severe_veto + soft_veto
+    if all_veto:
+        return f"⛔ <b>JANGAN MASUK</b> — {', '.join(all_veto)}"
+
+    # ---------- 3. ESTIMASI POIN KOREKSI DI TITIK KE-2 ----------
     base_ratio = _historical_dot2_pullback_ratio(df)
     mult = 1.0
     notes = []
@@ -906,7 +943,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     note_str = ", ".join(notes[:3])
     target_ema = _get_target_ema_text(curr, direction, est_pb)
 
-    # ---------- 3. MAPPING KE 4 KATEGORI KOREKSI ----------
+    # ---------- 4. MAPPING KE 4 KATEGORI KOREKSI ----------
     if est_pb < 0.50:
         return (
             f"🟢 <b>LANGSUNG LANJUT {dir_word} (0 – 0,49 poin)</b> — "
@@ -926,7 +963,6 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         f"🔴 <b>KOREKSI DALAM (&gt; 2,5 poin)</b> — "
         f"Tunggu di <b>{target_ema}</b> | Est. ~{est_pb:.2f} poin ({note_str})"
         )
-        
 
 
 # ==================== TELEGRAM & MAIN ====================
