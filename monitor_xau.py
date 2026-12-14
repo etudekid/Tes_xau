@@ -1016,6 +1016,132 @@ def _is_clean_breakout_from_sideways(df: pd.DataFrame) -> tuple[bool, str]:
     return False, ""
 
 
+def _get_sar_dot_number(df: pd.DataFrame, idx: int) -> int:
+    """Hitung posisi titik SAR ke berapa pada indeks candle tertentu."""
+    curr_bull = bool(df.iloc[idx]["psar_bull"])
+    dot_num = 1
+    for k in range(idx - 1, max(-1, idx - 15), -1):
+        if bool(df.iloc[k]["psar_bull"]) == curr_bull:
+            dot_num += 1
+        else:
+            break
+    return dot_num
+
+
+def _is_ema9_pullback_bar(df: pd.DataFrame, idx: int) -> tuple[bool, str, int]:
+    """Cek apakah candle pada indeks `idx` adalah candle konfirmasi menolak EMA 9 searah tren."""
+    if idx < 2:
+        return False, "", 0
+
+    curr = df.iloc[idx]
+    prev = df.iloc[idx - 1]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
+    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
+    if adx < 16.0:
+        return False, "", 0
+
+    dot_num = _get_sar_dot_number(df, idx)
+    if dot_num < 2 or dot_num > 6:
+        return False, "", dot_num
+
+    candle_range = float(curr["high"] - curr["low"])
+    if candle_range <= 0 or candle_range > (1.80 * atr):
+        return False, "", dot_num
+
+    curr_bull = bool(curr["psar_bull"])
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+    prev_ema9 = float(prev["ema9"])
+    open_px = float(curr["open"])
+    high_px = float(curr["high"])
+    low_px = float(curr["low"])
+    close_px = float(curr["close"])
+
+    if not curr_bull:
+        # Tren turun (SELL): candle konfirmasi MERAH menyentuh & tutup di bawah EMA 9
+        is_confirm_red = close_px < open_px
+        ema_ok = (
+            ema9 < ema21
+            and ema9 < ema50
+            and ema9 < prev_ema9
+            and ema21 <= (ema50 + 0.35 * atr)
+        )
+        touched_ema9 = high_px >= (ema9 - 0.20 * atr)
+        held_below = (
+            close_px < ema9
+            and close_px <= ema21
+            and close_px < ema50
+            and high_px <= (ema50 + 0.35 * atr)
+        )
+        not_too_far = (ema9 - close_px) <= (1.10 * atr)
+        if is_confirm_red and ema_ok and touched_ema9 and held_below and not_too_far:
+            return True, "sell", dot_num
+    else:
+        # Tren naik (BUY): candle konfirmasi HIJAU menyentuh & tutup di atas EMA 9
+        is_confirm_green = close_px > open_px
+        ema_ok = (
+            ema9 > ema21
+            and ema9 > ema50
+            and ema9 > prev_ema9
+            and ema21 >= (ema50 - 0.35 * atr)
+        )
+        touched_ema9 = low_px <= (ema9 + 0.20 * atr)
+        held_above = (
+            close_px > ema9
+            and close_px >= ema21
+            and close_px > ema50
+            and low_px >= (ema50 - 0.35 * atr)
+        )
+        not_too_far = (close_px - ema9) <= (1.10 * atr)
+        if is_confirm_green and ema_ok and touched_ema9 and held_above and not_too_far:
+            return True, "buy", dot_num
+
+    return False, "", dot_num
+
+
+def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool = False):
+    """Deteksi pantulan lanjutan di EMA 9 searah tren SAR (Titik ke-2 s/d ke-6)."""
+    if sideways or len(df) < 15:
+        return None
+
+    curr_idx = len(df) - 1
+    ok, direction, dot_num = _is_ema9_pullback_bar(df, curr_idx)
+    if not ok:
+        return None
+
+    # Anti-spam: jangan kirim ulang jika candle sebelumnya di siklus SAR yang sama sudah memicu
+    start_check = max(2, curr_idx - (dot_num - 2))
+    for prev_idx in range(curr_idx - 1, start_check - 1, -1):
+        prev_ok, _, _ = _is_ema9_pullback_bar(df, prev_idx)
+        if prev_ok:
+            return None
+
+    curr = df.iloc[curr_idx]
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+
+    if direction == "sell":
+        title = "🎯 <b>PANTULAN EMA 9 — SIAP SELL (HARGA ATAS)</b>"
+        detail = (
+            f"Candle konfirmasi MERAH selesai menolak EMA 9 &amp; tertahan di bawah EMA 21/50.\n"
+            f"Posisi Tren: <b>Titik SAR ke-{dot_num} (SELL)</b>\n"
+            f"Area Entri Ideal (Candle Berikutnya): <b>EMA 9 ({ema9:.2f})</b>\n"
+            f"Batas Batal: batal jika candle berikutnya tutup di atas <b>EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})</b>"
+        )
+    else:
+        title = "🎯 <b>PANTULAN EMA 9 — SIAP BUY (HARGA BAWAH)</b>"
+        detail = (
+            f"Candle konfirmasi HIJAU selesai memantul dari EMA 9 &amp; tertahan di atas EMA 21/50.\n"
+            f"Posisi Tren: <b>Titik SAR ke-{dot_num} (BUY)</b>\n"
+            f"Area Entri Ideal (Candle Berikutnya): <b>EMA 9 ({ema9:.2f})</b>\n"
+            f"Batas Batal: batal jika candle berikutnya tutup di bawah <b>EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})</b>"
+        )
+
+    return title, detail, direction
+
+
 def main():
     df_raw = get_xau_data(interval=INTERVAL, outputsize=400)
     df, next_sar = add_indicators(df_raw)
@@ -1031,10 +1157,12 @@ def main():
 
     active_flag = _check_flag_setup(df)
 
-    # Prioritaskan sinyal Struktur Istirahat (Bull/Bear Flag), lalu sinyal SAR M5
+    # Urutan prioritas: Struktur Istirahat -> SAR Titik ke-1/Pre-Alert -> Pantulan EMA 9
     signal = detect_rest_structure_m5(df)
     if signal is None:
         signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag)
+    if signal is None:
+        signal = detect_ema9_pullback_m5(df, sideways=sideways)
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
@@ -1056,12 +1184,17 @@ def main():
 
     if signal:
         title, detail, direction = signal
-        dot2_note = assess_dot2_sar_potential(df, direction, sideways=sideways)
+        is_ema9_signal = "PANTULAN EMA 9" in title
+        dot2_line = (
+            ""
+            if is_ema9_signal
+            else f"Potensi Titik ke-2 SAR: {assess_dot2_sar_potential(df, direction, sideways=sideways)}\n"
+        )
         msg = (
             f"{title}\n"
             f"{sw_banner}"
             f"{detail}\n\n"
-            f"Potensi Titik ke-2 SAR: {dot2_note}\n"
+            f"{dot2_line}"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
@@ -1079,8 +1212,8 @@ def main():
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
         sample_dot2 = assess_dot2_sar_potential(df, curr_dir, sideways=sideways)
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Flag)</b>\n"
-            f"Tidak ada sinyal SAR maupun Struktur Istirahat pada candle M5 terbaru.\n\n"
+            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Flag + EMA 9)</b>\n"
+            f"Tidak ada sinyal SAR, Struktur Istirahat, maupun Pantulan EMA 9 pada candle M5 terbaru.\n\n"
             f"Simulasi Potensi Titik ke-2 ({curr_dir.upper()}): {sample_dot2}\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
@@ -1099,3 +1232,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+            
