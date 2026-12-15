@@ -831,32 +831,20 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
 
     # ---------- 1. CEK SYARAT VETO BERAT (TIDAK BISA DIKECUALIKAN) ----------
     severe_veto = []
-    if size_ratio >= 3.00:
-        severe_veto.append(f"spike candle 1 terlalu ekstrem ({candle_range:.2f} poin)")
+    
     if (consec_same >= 4 and sar_ratio >= 2.80 and ext_ratio >= 0.80) or (
         sar_ratio >= 3.50 and ext_ratio >= 0.80
     ):
         severe_veto.append(
             f"kelelahan {consec_same} candle searah &amp; jarak SAR {dist_sar:.2f} poin ({sar_ratio:.1f}x ATR)"
         )
-    if against_3ema and hit_wall_dead and (overextended or sar_far):
-        severe_veto.append("lawan 3 EMA, candle melar &amp; mentok tembok EMA 21/50")
         
     if sideways and body_ratio < 0.25:
         severe_veto.append("sideways dengan candle 1 ragu/doji")
 
     # ---------- 2. CEK VETO WARNA / EKOR + PENGECUALIAN JEMPUT EMA 9 ----------
     soft_veto = []
-    if not same_color:
-        soft_veto.append("candle 1 berlawanan warna dengan arah SAR")
-    if aligned_3ema and same_color:
-        wick_veto = (wick_ratio >= 0.65) or (wick_ratio >= 0.55 and lead_wick >= 0.60 * atr)
-    else:
-        wick_veto = wick_ratio >= 0.48
-
-    if wick_veto:
-        soft_veto.append(f"ekor penolakan ekstrem ({wick_ratio * 100:.0f}%)")
-    
+    wick_veto = False
 
     is_ema9_retest = (
         (not severe_veto)
