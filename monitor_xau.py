@@ -1236,7 +1236,15 @@ def main():
         sw_text = "✅ TIDAK SIDEWAYS (Pasar Aktif)"
 
     sw_banner = f"⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b> ({sw_reason})\n" if sideways else ""
-
+    
+    atr_val = float(curr["atr"])
+    if atr_val < 4.0:
+        atr_label = "<b>(Jauh)</b>"
+    elif atr_val <= 5.0:
+        atr_label = "<b>(Normal)</b>"
+    else:
+        atr_label = "<b>(Rapat)</b>"
+        
     if signal:
         title, detail, direction = signal
         is_ema9_signal = "PANTULAN EMA 9" in title
@@ -1254,7 +1262,7 @@ def main():
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
-            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f}\n"
+            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
             f"Struktur Istirahat: {flag_text}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
@@ -1274,7 +1282,7 @@ def main():
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
-            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f}\n"
+            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
             f"Struktur Istirahat: {flag_text}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
