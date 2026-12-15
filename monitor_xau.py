@@ -1254,17 +1254,17 @@ def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool, sw_reason: str = "
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
 
     # --- TAHAP 2: KONFIRMASI PANTULAN EMA 9 (CANDLE EKSEKUSI) ---
-    ok, direction, dot_num = _can_trigger_ema9_pullback(df, curr_idx, sideways)
+    ok, direction, dot_num = _can_trigger_ema9_pullback(df, sideways, sw_reason)
     if ok:
         start_check = max(14, curr_idx - min(dot_num - 2, 4))
         for prev_idx in range(curr_idx - 1, start_check - 1, -1):
             prev_df = df.iloc[: prev_idx + 1]
-            prev_sw, _ = is_sideways_m5(prev_df)
+            prev_sw, prev_sw_reason = is_sideways_m5(prev_df)
             if prev_sw:
                 prev_bo, _ = _is_clean_breakout_from_sideways(prev_df)
                 if prev_bo:
                     prev_sw = False
-            prev_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_idx, prev_sw)
+            prev_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_sw, prev_sw_reason)
             if prev_ok:
                 return None
 
@@ -1306,9 +1306,9 @@ def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool, sw_reason: str = "
         pre_start = max(14, curr_idx - 3)
         for prev_idx in range(curr_idx - 1, pre_start - 1, -1):
             prev_df = df.iloc[: prev_idx + 1]
-            prev_sw, _ = is_sideways_m5(prev_df)
+            prev_sw, prev_sw_reason = is_sideways_m5(prev_df)
             p_ok, _, _ = _can_trigger_ema9_prealert(prev_df, prev_idx, prev_sw)
-            c_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_idx, prev_sw)
+            c_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_sw, prev_sw_reason)
             if p_ok or c_ok:
                 return None
 
