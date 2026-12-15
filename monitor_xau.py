@@ -831,7 +831,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
 
     # ---------- 1. CEK SYARAT VETO BERAT (TIDAK BISA DIKECUALIKAN) ----------
     severe_veto = []
-    if size_ratio >= 2.20:
+    if size_ratio >= 3.00:
         severe_veto.append(f"spike candle 1 terlalu ekstrem ({candle_range:.2f} poin)")
     if (consec_same >= 4 and sar_ratio >= 2.80 and ext_ratio >= 0.80) or (
         sar_ratio >= 3.50 and ext_ratio >= 0.80
