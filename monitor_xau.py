@@ -1215,7 +1215,7 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     return False, "", dot_num
 
 
-def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool):
+def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool, sw_reason: str = ""):
     """Deteksi Pre-Alert sentuh EMA 9 dan konfirmasi pantulan EMA 9 searah tren."""
     if len(df) < 15:
         return None
