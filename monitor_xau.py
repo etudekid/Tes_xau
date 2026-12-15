@@ -1145,54 +1145,168 @@ def _can_trigger_ema9_pullback(
 
     return True, direction, dot_num
 
+def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
+    """Cek candle koreksi yang menyentuh EMA 9 untuk Pre-Alert 1 candle lebih awal."""
+    if sideways or idx < 2:
+        return False, "", 0
 
-def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool = False, sw_reason: str = ""):
-    """Deteksi pantulan lanjutan di EMA 9 searah tren SAR (Titik ke-2 s/d ke-6)."""
+    curr = df.iloc[idx]
+    prev = df.iloc[idx - 1]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
+    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
+    if adx < 16.0:
+        return False, "", 0
+
+    dot_num = _get_sar_dot_number(df, idx)
+    if dot_num < 2 or dot_num > 20:
+        return False, "", dot_num
+
+    candle_range = float(curr["high"]) - float(curr["low"])
+    if candle_range <= 0 or candle_range > (2.20 * atr):
+        return False, "", dot_num
+
+    curr_bull = bool(curr["psar_bull"])
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+    prev_ema9 = float(prev["ema9"])
+    open_px = float(curr["open"])
+    high_px = float(curr["high"])
+    low_px = float(curr["low"])
+    close_px = float(curr["close"])
+
+    if not curr_bull:
+        # Tren turun (SELL): candle koreksi HIJAU/doji menyentuh EMA 9
+        is_pullback_candle = close_px >= open_px
+        ema_ok = (
+            ema9 < ema21
+            and ema9 < ema50
+            and ema9 < prev_ema9
+            and ema21 <= (ema50 + 0.35 * atr)
+        )
+        touched_ema9 = high_px >= (ema9 - 0.25 * atr)
+        held_zone = (
+            close_px <= (ema9 + 0.35 * atr)
+            and close_px < ema21
+            and close_px < ema50
+            and high_px <= (ema50 + 0.35 * atr)
+        )
+        if is_pullback_candle and ema_ok and touched_ema9 and held_zone:
+            return True, "sell", dot_num
+    else:
+        # Tren naik (BUY): candle koreksi MERAH/doji menyentuh EMA 9
+        is_pullback_candle = close_px <= open_px
+        ema_ok = (
+            ema9 > ema21
+            and ema9 > ema50
+            and ema9 > prev_ema9
+            and ema21 >= (ema50 - 0.35 * atr)
+        )
+        touched_ema9 = low_px <= (ema9 + 0.25 * atr)
+        held_zone = (
+            close_px >= (ema9 - 0.35 * atr)
+            and close_px > ema21
+            and close_px > ema50
+            and low_px >= (ema50 - 0.35 * atr)
+        )
+        if is_pullback_candle and ema_ok and touched_ema9 and held_zone:
+            return True, "buy", dot_num
+
+    return False, "", dot_num
+
+
+def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool):
+    """Deteksi Pre-Alert sentuh EMA 9 dan konfirmasi pantulan EMA 9 searah tren."""
     if len(df) < 15:
         return None
 
-    ok, direction, dot_num = _can_trigger_ema9_pullback(df, sideways, sw_reason)
-    if not ok:
-        return None
-
-    # Anti-spam: jangan kirim ulang jika candle sebelumnya di siklus SAR yang sama sudah memicu
     curr_idx = len(df) - 1
-    start_check = max(14, curr_idx - min(dot_num - 2, 4))
-    for prev_idx in range(curr_idx - 1, start_check - 1, -1):
-        prev_df = df.iloc[: prev_idx + 1]
-        prev_sw, prev_sw_reason = is_sideways_m5(prev_df)
-        if prev_sw:
-            prev_bo, _ = _is_clean_breakout_from_sideways(prev_df)
-            if prev_bo:
-                prev_sw = False
-        prev_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_sw, prev_sw_reason)
-        if prev_ok:
-            return None
-
     curr = df.iloc[curr_idx]
     ema9 = float(curr["ema9"])
     ema21 = float(curr["ema21"])
     ema50 = float(curr["ema50"])
+    close_px = float(curr["close"])
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
 
-    if direction == "sell":
-        title = "🎯 <b>PANTULAN EMA 9 — SIAP SELL (HARGA ATAS)</b>"
-        detail = (
-            f"Candle konfirmasi MERAH selesai menolak EMA 9 &amp; tertahan di bawah EMA 21/50.\n"
-            f"Posisi Tren: <b>Titik SAR ke-{dot_num} (SELL)</b>\n"
-            f"Area Entri Ideal (Candle Berikutnya): <b>EMA 9 ({ema9:.2f})</b>\n"
-            f"Batas Batal: batal jika candle berikutnya tutup di atas <b>EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})</b>"
-        )
-    else:
-        title = "🎯 <b>PANTULAN EMA 9 — SIAP BUY (HARGA BAWAH)</b>"
-        detail = (
-            f"Candle konfirmasi HIJAU selesai memantul dari EMA 9 &amp; tertahan di atas EMA 21/50.\n"
-            f"Posisi Tren: <b>Titik SAR ke-{dot_num} (BUY)</b>\n"
-            f"Area Entri Ideal (Candle Berikutnya): <b>EMA 9 ({ema9:.2f})</b>\n"
-            f"Batas Batal: batal jika candle berikutnya tutup di bawah <b>EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})</b>"
-        )
+    # --- TAHAP 2: KONFIRMASI PANTULAN EMA 9 (CANDLE EKSEKUSI) ---
+    ok, direction, dot_num = _can_trigger_ema9_pullback(df, curr_idx, sideways)
+    if ok:
+        start_check = max(14, curr_idx - min(dot_num - 2, 4))
+        for prev_idx in range(curr_idx - 1, start_check - 1, -1):
+            prev_df = df.iloc[: prev_idx + 1]
+            prev_sw, _ = is_sideways_m5(prev_df)
+            if prev_sw:
+                prev_bo, _ = _is_clean_breakout_from_sideways(prev_df)
+                if prev_bo:
+                    prev_sw = False
+            prev_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_idx, prev_sw)
+            if prev_ok:
+                return None
 
-    return title, detail, direction
+        dist_ema9 = abs(close_px - ema9)
+        is_near_ema9 = dist_ema9 <= max(1.50, 0.45 * atr)
 
+        if direction == "sell":
+            if is_near_ema9:
+                title = "🎯 <b>PANTULAN EMA 9 — AMAN MASUK SELL</b>"
+                entry_status = f"<b>✅ AMAN LANGSUNG MASUK</b> (dekat EMA 9: {ema9:.2f}, selisih {dist_ema9:.2f} poin)"
+            else:
+                title = "🎯 <b>PANTULAN EMA 9 — SIAP SELL (TUNGGU RETEST)</b>"
+                entry_status = f"<b>⏳ Tunggu retest di EMA 9 ({ema9:.2f})</b> (jarak sudah {dist_ema9:.2f} poin)"
+            detail = (
+                f"Candle konfirmasi MERAH selesai memantul dari EMA 9 & tertahan di bawah EMA 21/50.\n"
+                f"Posisi Tren: <b>Titik SAR ke-{dot_num} (SELL)</b>\n"
+                f"Status Entri: {entry_status}\n"
+                f"Batas Batal: batal jika candle berikutnya tutup di atas EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
+            )
+            return title, detail, direction
+        else:
+            if is_near_ema9:
+                title = "🎯 <b>PANTULAN EMA 9 — AMAN MASUK BUY</b>"
+                entry_status = f"<b>✅ AMAN LANGSUNG MASUK</b> (dekat EMA 9: {ema9:.2f}, selisih {dist_ema9:.2f} poin)"
+            else:
+                title = "🎯 <b>PANTULAN EMA 9 — SIAP BUY (TUNGGU RETEST)</b>"
+                entry_status = f"<b>⏳ Tunggu retest di EMA 9 ({ema9:.2f})</b> (jarak sudah {dist_ema9:.2f} poin)"
+            detail = (
+                f"Candle konfirmasi HIJAU selesai memantul dari EMA 9 & tertahan di atas EMA 21/50.\n"
+                f"Posisi Tren: <b>Titik SAR ke-{dot_num} (BUY)</b>\n"
+                f"Status Entri: {entry_status}\n"
+                f"Batas Batal: batal jika candle berikutnya tutup di bawah EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
+            )
+            return title, detail, direction
+
+    # --- TAHAP 1: PRE-ALERT SENTUH EMA 9 (CANDLE PERSIAPAN) ---
+    pre_ok, pre_dir, pre_dot = _can_trigger_ema9_prealert(df, curr_idx, sideways)
+    if pre_ok:
+        pre_start = max(14, curr_idx - 3)
+        for prev_idx in range(curr_idx - 1, pre_start - 1, -1):
+            prev_df = df.iloc[: prev_idx + 1]
+            prev_sw, _ = is_sideways_m5(prev_df)
+            p_ok, _, _ = _can_trigger_ema9_prealert(prev_df, prev_idx, prev_sw)
+            c_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_idx, prev_sw)
+            if p_ok or c_ok:
+                return None
+
+        if pre_dir == "sell":
+            title = "👀 <b>PRE-ALERT PANTULAN EMA 9 — SIAP PANTAU SELL</b>"
+            detail = (
+                f"Harga mulai koreksi menyentuh area <b>EMA 9 ({ema9:.2f})</b> & masih tertahan di bawah EMA 21/50.\n"
+                f"Posisi Tren: <b>Titik SAR ke-{pre_dot} (SELL)</b>\n"
+                f"Aksi: Buka chart & bersiap SELL jika candle M5 berikutnya tutup <b>MERAH</b> memantul di bawah EMA 9.\n"
+                f"Batas Batal: batal jika tembus ke atas EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
+            )
+            return title, detail, pre_dir
+        else:
+            title = "👀 <b>PRE-ALERT PANTULAN EMA 9 — SIAP PANTAU BUY</b>"
+            detail = (
+                f"Harga mulai koreksi menyentuh area <b>EMA 9 ({ema9:.2f})</b> & masih tertahan di atas EMA 21/50.\n"
+                f"Posisi Tren: <b>Titik SAR ke-{pre_dot} (BUY)</b>\n"
+                f"Aksi: Buka chart & bersiap BUY jika candle M5 berikutnya tutup <b>HIJAU</b> memantul di atas EMA 9.\n"
+                f"Batas Batal: batal jika jebol ke bawah EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
+            )
+            return title, detail, pre_dir
+
+    return None
 
 def main():
     df_raw = get_xau_data(interval=INTERVAL, outputsize=400)
