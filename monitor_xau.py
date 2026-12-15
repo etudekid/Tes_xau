@@ -1222,7 +1222,7 @@ def main():
     active_flag = _check_flag_setup(df)
 
     # Urutan prioritas: Struktur Istirahat -> SAR Titik ke-1/Pre-Alert -> Pantulan EMA 9
-    signal = none
+    signal = None
     if signal is None:
         signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag)
     if signal is None:
