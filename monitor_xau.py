@@ -1147,14 +1147,14 @@ def _can_trigger_ema9_pullback(
 
 def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     """Cek candle koreksi yang menyentuh EMA 9 untuk Pre-Alert 1 candle lebih awal."""
-    if sideways or idx < 2:
+    if idx < 2:
         return False, "", 0
 
     curr = df.iloc[idx]
     prev = df.iloc[idx - 1]
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
     adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
-    if adx < 16.0:
+    if adx < 13.0:
         return False, "", 0
 
     dot_num = _get_sar_dot_number(df, idx)
@@ -1170,19 +1170,33 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     ema21 = float(curr["ema21"])
     ema50 = float(curr["ema50"])
     prev_ema9 = float(prev["ema9"])
+    prev_close = float(prev["close"])
+    prev_ema21 = float(prev["ema21"])
+    prev_ema50 = float(prev["ema50"])
     open_px = float(curr["open"])
     high_px = float(curr["high"])
     low_px = float(curr["low"])
     close_px = float(curr["close"])
 
     if not curr_bull:
+        # Boleh lolos dari filter sideways jika 2 candle terakhir sudah tutup bersih di bawah EMA 21 & 50
+        escaped_sw = (
+            close_px < ema21
+            and close_px < ema50
+            and prev_close < prev_ema21
+            and prev_close < prev_ema50
+            and ema9 < prev_ema9
+        )
+        if sideways and not escaped_sw:
+            return False, "", dot_num
+
         # Tren turun (SELL): candle koreksi HIJAU/doji menyentuh EMA 9
         is_pullback_candle = close_px >= open_px
         ema_ok = (
             ema9 < ema21
-            and ema9 < ema50
+            and ema9 <= (ema50 + 0.30 * atr)
             and ema9 < prev_ema9
-            and ema21 <= (ema50 + 0.35 * atr)
+            and ema21 <= (ema50 + 0.50 * atr)
         )
         touched_ema9 = high_px >= (ema9 - 0.25 * atr)
         held_zone = (
@@ -1194,13 +1208,24 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
         if is_pullback_candle and ema_ok and touched_ema9 and held_zone:
             return True, "sell", dot_num
     else:
+        # Boleh lolos dari filter sideways jika 2 candle terakhir sudah tutup bersih di atas EMA 21 & 50
+        escaped_sw = (
+            close_px > ema21
+            and close_px > ema50
+            and prev_close > prev_ema21
+            and prev_close > prev_ema50
+            and ema9 > prev_ema9
+        )
+        if sideways and not escaped_sw:
+            return False, "", dot_num
+
         # Tren naik (BUY): candle koreksi MERAH/doji menyentuh EMA 9
         is_pullback_candle = close_px <= open_px
         ema_ok = (
             ema9 > ema21
-            and ema9 > ema50
+            and ema9 >= (ema50 - 0.30 * atr)
             and ema9 > prev_ema9
-            and ema21 >= (ema50 - 0.35 * atr)
+            and ema21 >= (ema50 - 0.50 * atr)
         )
         touched_ema9 = low_px <= (ema9 + 0.25 * atr)
         held_zone = (
