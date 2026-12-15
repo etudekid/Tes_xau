@@ -1060,7 +1060,7 @@ def _is_ema9_pullback_bar(df: pd.DataFrame, idx: int) -> tuple[bool, str, int]:
         return False, "", 0
 
     dot_num = _get_sar_dot_number(df, idx)
-    if dot_num < 2 or dot_num > 6:
+    if dot_num < 2 or dot_num > 20:
         return False, "", dot_num
 
     candle_range = float(curr["high"] - curr["low"])
@@ -1169,7 +1169,7 @@ def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool = False, sw_reason:
 
     # Anti-spam: jangan kirim ulang jika candle sebelumnya di siklus SAR yang sama sudah memicu
     curr_idx = len(df) - 1
-    start_check = max(14, curr_idx - (dot_num - 2))
+    start_check = max(14, curr_idx - min(dot_num - 2, 4))
     for prev_idx in range(curr_idx - 1, start_check - 1, -1):
         prev_df = df.iloc[: prev_idx + 1]
         prev_sw, prev_sw_reason = is_sideways_m5(prev_df)
