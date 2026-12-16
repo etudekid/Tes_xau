@@ -1146,7 +1146,7 @@ def _can_trigger_ema9_pullback(
     return True, direction, dot_num
 
 def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
-    """Pre-Alert 1 candle lebih awal saat struktur tren siap & harga dekat area EMA 9."""
+    """Pre-Alert tepat saat candle koreksi mulai mendekati/menyentuh zona EMA 9."""
     if idx < 2:
         return False, "", 0
 
@@ -1173,9 +1173,16 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     prev_close = float(prev["close"])
     prev_ema21 = float(prev["ema21"])
     prev_ema50 = float(prev["ema50"])
+    prev_high = float(prev["high"])
+    prev_low = float(prev["low"])
+    open_px = float(curr["open"])
     high_px = float(curr["high"])
     low_px = float(curr["low"])
     close_px = float(curr["close"])
+
+    # Batas ketat agar tidak bunyi saat harga masih jauh dari EMA 9
+    max_touch_gap = max(1.20, min(2.00, 0.35 * atr))
+    max_close_gap = max(1.80, min(2.50, 0.50 * atr))
 
     if not curr_bull:
         escaped_sw = (
@@ -1200,8 +1207,11 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
             and close_px < ema50
             and high_px <= (ema50 + 0.35 * atr)
         )
-        near_zone = (ema9 - close_px) <= max(3.50, 1.15 * atr)
-        if ema_ok and held_zone and near_zone:
+        approaching = (close_px >= open_px) or (high_px > prev_high)
+        near_ema9_touch = high_px >= (ema9 - max_touch_gap)
+        near_ema9_close = (ema9 - close_px) <= max_close_gap
+
+        if ema_ok and held_zone and approaching and near_ema9_touch and near_ema9_close:
             return True, "sell", dot_num
     else:
         escaped_sw = (
@@ -1226,8 +1236,11 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
             and close_px > ema50
             and low_px >= (ema50 - 0.35 * atr)
         )
-        near_zone = (close_px - ema9) <= max(3.50, 1.15 * atr)
-        if ema_ok and held_zone and near_zone:
+        approaching = (close_px <= open_px) or (low_px < prev_low)
+        near_ema9_touch = low_px <= (ema9 + max_touch_gap)
+        near_ema9_close = (close_px - ema9) <= max_close_gap
+
+        if ema_ok and held_zone and approaching and near_ema9_touch and near_ema9_close:
             return True, "buy", dot_num
 
     return False, "", dot_num
