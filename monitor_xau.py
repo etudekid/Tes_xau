@@ -364,7 +364,7 @@ def is_sideways_m5(df: pd.DataFrame):
     prior_sar_flips = sum(
         1 for i in range(1, len(prior_sar)) if prior_sar[i] != prior_sar[i - 1]
     )
-    if prior_sar_flips >= 2:
+    if prior_sar_flips >= 3 or (prior_sar_flips >= 2 and adx < 20.0):
         return True, f"SAR bolak-balik ({prior_sar_flips}x flip dalam 1 jam terakhir)"
 
     # 2. Cek harga mengocok EMA 21 + kemiringan EMA 21 datar
