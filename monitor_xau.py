@@ -1146,7 +1146,7 @@ def _can_trigger_ema9_pullback(
     return True, direction, dot_num
 
 def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
-    """Pre-Alert tepat saat tren sudah merenggang & candle koreksi merapat ke EMA 9."""
+    """Pre-Alert tepat saat tren sudah merenggang & candle koreksi merapat ke zona EMA 9-21."""
     if sideways or idx < 6:
         return False, "", 0
 
@@ -1169,7 +1169,7 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     ema9 = float(curr["ema9"])
     ema21 = float(curr["ema21"])
     ema50 = float(curr["ema50"])
-    prev_ema9 = float(prev["ema9"])
+    ema9_3ago = float(df.iloc[idx - 3]["ema9"])
     prev_ema21 = float(prev["ema21"])
     ema21_5ago = float(df.iloc[idx - 5]["ema21"])
     prev_high = float(prev["high"])
@@ -1179,9 +1179,9 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     low_px = float(curr["low"])
     close_px = float(curr["close"])
 
-    # Wajib EMA 9 & 21 sudah merenggang dan EMA 21 benar-benar miring (bukan datar)
-    min_ema_gap = max(1.30, 0.38 * atr)
-    min_ema21_slope = max(0.90, 0.25 * atr)
+    # Wajib EMA 9 & 21 sudah merenggang dan EMA 21 miring, dengan plafon saat ATR besar
+    min_ema_gap = max(1.20, min(1.80, 0.35 * atr))
+    min_ema21_slope = max(0.90, min(1.40, 0.25 * atr))
 
     # Batas ketat agar tidak bunyi saat harga masih jauh dari EMA 9
     max_touch_gap = max(1.20, min(2.00, 0.35 * atr))
@@ -1194,12 +1194,11 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
             ema_spread_ok
             and ema21_sloping
             and ema9 <= (ema50 + 0.30 * atr)
-            and ema9 < prev_ema9
+            and ema9 < ema9_3ago
             and ema21 <= (ema50 + 0.50 * atr)
         )
         held_zone = (
-            close_px <= (ema9 + 0.35 * atr)
-            and close_px < ema21
+            close_px < ema21
             and close_px < ema50
             and high_px <= (ema50 + 0.35 * atr)
         )
@@ -1216,12 +1215,11 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
             ema_spread_ok
             and ema21_sloping
             and ema9 >= (ema50 - 0.30 * atr)
-            and ema9 > prev_ema9
+            and ema9 > ema9_3ago
             and ema21 >= (ema50 - 0.50 * atr)
         )
         held_zone = (
-            close_px >= (ema9 - 0.35 * atr)
-            and close_px > ema21
+            close_px > ema21
             and close_px > ema50
             and low_px >= (ema50 - 0.35 * atr)
         )
