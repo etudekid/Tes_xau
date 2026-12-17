@@ -1146,15 +1146,15 @@ def _can_trigger_ema9_pullback(
     return True, direction, dot_num
 
 def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
-    """Pre-Alert tepat saat candle koreksi mulai mendekati/menyentuh zona EMA 9."""
-    if idx < 2:
+    """Pre-Alert tepat saat tren sudah merenggang & candle koreksi merapat ke EMA 9."""
+    if sideways or idx < 6:
         return False, "", 0
 
     curr = df.iloc[idx]
     prev = df.iloc[idx - 1]
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
     adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
-    if adx < 13.0:
+    if adx < 15.0:
         return False, "", 0
 
     dot_num = _get_sar_dot_number(df, idx)
@@ -1170,9 +1170,8 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     ema21 = float(curr["ema21"])
     ema50 = float(curr["ema50"])
     prev_ema9 = float(prev["ema9"])
-    prev_close = float(prev["close"])
     prev_ema21 = float(prev["ema21"])
-    prev_ema50 = float(prev["ema50"])
+    ema21_5ago = float(df.iloc[idx - 5]["ema21"])
     prev_high = float(prev["high"])
     prev_low = float(prev["low"])
     open_px = float(curr["open"])
@@ -1180,23 +1179,20 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
     low_px = float(curr["low"])
     close_px = float(curr["close"])
 
+    # Wajib EMA 9 & 21 sudah merenggang dan EMA 21 benar-benar miring (bukan datar)
+    min_ema_gap = max(1.30, 0.38 * atr)
+    min_ema21_slope = max(0.90, 0.25 * atr)
+
     # Batas ketat agar tidak bunyi saat harga masih jauh dari EMA 9
     max_touch_gap = max(1.20, min(2.00, 0.35 * atr))
     max_close_gap = max(1.80, min(2.50, 0.50 * atr))
 
     if not curr_bull:
-        escaped_sw = (
-            close_px < ema21
-            and close_px < ema50
-            and prev_close < prev_ema21
-            and prev_close < prev_ema50
-            and ema9 < prev_ema9
-        )
-        if sideways and not escaped_sw:
-            return False, "", dot_num
-
+        ema_spread_ok = (ema21 - ema9) >= min_ema_gap
+        ema21_sloping = (ema21_5ago - ema21) >= min_ema21_slope and ema21 < prev_ema21
         ema_ok = (
-            ema9 < ema21
+            ema_spread_ok
+            and ema21_sloping
             and ema9 <= (ema50 + 0.30 * atr)
             and ema9 < prev_ema9
             and ema21 <= (ema50 + 0.50 * atr)
@@ -1214,18 +1210,11 @@ def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
         if ema_ok and held_zone and approaching and near_ema9_touch and near_ema9_close:
             return True, "sell", dot_num
     else:
-        escaped_sw = (
-            close_px > ema21
-            and close_px > ema50
-            and prev_close > prev_ema21
-            and prev_close > prev_ema50
-            and ema9 > prev_ema9
-        )
-        if sideways and not escaped_sw:
-            return False, "", dot_num
-
+        ema_spread_ok = (ema9 - ema21) >= min_ema_gap
+        ema21_sloping = (ema21 - ema21_5ago) >= min_ema21_slope and ema21 > prev_ema21
         ema_ok = (
-            ema9 > ema21
+            ema_spread_ok
+            and ema21_sloping
             and ema9 >= (ema50 - 0.30 * atr)
             and ema9 > prev_ema9
             and ema21 >= (ema50 - 0.50 * atr)
