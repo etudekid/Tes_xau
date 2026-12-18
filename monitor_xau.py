@@ -545,6 +545,295 @@ def _build_ema_wall_note(close_px: float, ema21: float, ema50: float, atr: float
     return ""
 
 
+def _is_steep_trend(df: pd.DataFrame, direction: str) -> bool:
+    """
+    Deteksi apakah tren searah sinyal sedang SANGAT CURAM sehingga harga berpeluang besar
+    langsung memantul di EMA 9 tanpa koreksi lebih dalam ke EMA 21.
+    """
+    if len(df) < 8:
+        return False
+
+    curr = df.iloc[-1]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 0.0
+    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
+    if atr <= 0 or adx < 28.0:
+        return False
+
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+    curr_bull = bool(curr["psar_bull"])
+
+    if direction == "buy":
+        if not (ema9 > ema21 > ema50 and curr_bull):
+            return False
+        ema9_slope3 = ema9 - float(df["ema9"].iloc[-4])
+        ema21_slope5 = ema21 - float(df["ema21"].iloc[-6])
+        gap_now = ema9 - ema21
+        gap_prev3 = float(df["ema9"].iloc[-4]) - float(df["ema21"].iloc[-4])
+    else:
+        if not (ema9 < ema21 < ema50 and (not curr_bull)):
+            return False
+        ema9_slope3 = float(df["ema9"].iloc[-4]) - ema9
+        ema21_slope5 = float(df["ema21"].iloc[-6]) - ema21
+        gap_now = ema21 - ema9
+        gap_prev3 = float(df["ema21"].iloc[-4]) - float(df["ema9"].iloc[-4])
+
+    adx_prev3 = float(df["adx"].iloc[-4])
+    adx_holding = adx >= (adx_prev3 - 1.0)
+    steep_slopes = (ema9_slope3 >= max(1.80, 0.50 * atr)) and (ema21_slope5 >= max(1.80, 0.55 * atr))
+    wide_fanning = (gap_now >= max(2.80, 0.85 * atr)) and (gap_prev3 <= 0 or gap_now >= 0.85 * gap_prev3)
+
+    return adx_holding and steep_slopes and wide_fanning
+
+
+def _find_stronger_magnet_behind_ema9(
+    df: pd.DataFrame,
+    direction: str,
+    signal_kind: str,
+    active_flag=None,
+    is_steep: bool = False,
+):
+    """
+    Pindai apakah di belakang EMA 9 (searah koreksi) terdapat area magnet yang lebih kuat
+    yang berpotensi membuat harga menembus EMA 9 dulu sebelum berbalik:
+    1. Klaster struktur SBR/RBS (pivot swing 5-candle dari 35 candle terakhir) atau atap/lantai Flag di belakang EMA 9
+    2. EMA 21 / EMA 50 yang berada cukup dekat di belakang EMA 9 (masih dalam jangkauan koreksi & di dalam SAR)
+
+    Return dict {'z_lo', 'z_hi', 'reason', 'inval_text'} atau None jika tidak ada magnet lebih kuat.
+    """
+    if len(df) < 12:
+        return None
+
+    curr = df.iloc[-1]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 0.0
+    if atr <= 0:
+        return None
+
+    close_px = float(curr["close"])
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+    psar = float(curr["psar"])
+
+    min_sep = max(0.75, 0.22 * atr)
+    safety_pad = max(0.25, 0.06 * atr)
+
+    # Jangkauan wajar magnet di belakang EMA 9
+    if is_steep:
+        ema21_max_dist = max(3.50, 0.90 * atr)
+        struct_max_dist = max(3.50, 0.85 * atr)
+    else:
+        ema21_mult = 1.20 if atr >= 4.50 else 1.10
+        ema21_max_dist = max(4.50, ema21_mult * atr)
+        struct_max_dist = max(4.20, 1.05 * atr)
+    ema50_max_dist = max(4.00, 1.00 * atr)
+
+    # Batas pengaman SAR (berlaku jika SAR sudah berada di sisi pelindung sinyal)
+    sar_guards = (
+        (signal_kind != "sar_prealert")
+        and ((direction == "sell" and psar > ema9) or (direction == "buy" and psar < ema9))
+    )
+
+    if direction == "sell":
+        min_level = ema9 + min_sep
+        max_level = ema9 + max(ema21_max_dist, struct_max_dist)
+        if sar_guards:
+            max_level = min(max_level, psar - safety_pad)
+        if max_level <= min_level:
+            return None
+    else:
+        max_level = ema9 - min_sep
+        min_level = ema9 - max(ema21_max_dist, struct_max_dist)
+        if sar_guards:
+            min_level = max(min_level, psar + safety_pad)
+        if max_level <= min_level:
+            return None
+
+    # --- 1. Cek Magnet Struktur Horizontal (SBR / RBS / Swing 5-bar / Batas Flag) ---
+    hist_start = max(0, len(df) - 36)
+    hist_end = max(hist_start, len(df) - 2)
+    hist = df.iloc[hist_start:hist_end]
+    h_vals = hist["high"].tolist()
+    l_vals = hist["low"].tolist()
+
+    struct_points = []  # (price, weight, tag)
+    last_hi_k = -10
+    last_lo_k = -10
+    if len(hist) >= 5:
+        for k in range(2, len(hist) - 2):
+            win_hi = max(h_vals[k - 2 : k + 3])
+            win_lo = min(l_vals[k - 2 : k + 3])
+            is_piv_hi = (
+                h_vals[k] == win_hi
+                and h_vals[k] > min(h_vals[k - 2], h_vals[k - 1])
+                and h_vals[k] > min(h_vals[k + 1], h_vals[k + 2])
+                and (k - last_hi_k) >= 3
+            )
+            is_piv_lo = (
+                l_vals[k] == win_lo
+                and l_vals[k] < max(l_vals[k - 2], l_vals[k - 1])
+                and l_vals[k] < max(l_vals[k + 1], l_vals[k + 2])
+                and (k - last_lo_k) >= 3
+            )
+
+            if is_piv_hi:
+                last_hi_k = k
+            if is_piv_lo:
+                last_lo_k = k
+
+            if direction == "sell":
+                if is_piv_lo and min_level <= l_vals[k] <= min(max_level, ema9 + struct_max_dist) and l_vals[k] > close_px:
+                    struct_points.append((float(l_vals[k]), 2, "SBR"))
+                if is_piv_hi and min_level <= h_vals[k] <= min(max_level, ema9 + struct_max_dist):
+                    struct_points.append((float(h_vals[k]), 1, "resistance"))
+            else:
+                if is_piv_hi and max(min_level, ema9 - struct_max_dist) <= h_vals[k] <= max_level and h_vals[k] < close_px:
+                    struct_points.append((float(h_vals[k]), 2, "RBS"))
+                if is_piv_lo and max(min_level, ema9 - struct_max_dist) <= l_vals[k] <= max_level:
+                    struct_points.append((float(l_vals[k]), 1, "support"))
+
+    if active_flag is not None and active_flag[0] == direction:
+        _, f_high, f_low, _ = active_flag
+        if direction == "sell" and min_level <= f_high <= min(max_level, ema9 + struct_max_dist):
+            struct_points.append((float(f_high), 2, "atap Flag/SBR"))
+        elif direction == "buy" and max(min_level, ema9 - struct_max_dist) <= f_low <= max_level:
+            struct_points.append((float(f_low), 2, "lantai Flag/RBS"))
+
+    best_struct = None  # (level, weight, tag)
+    if struct_points:
+        tol = max(0.60, 0.25 * atr)
+        struct_points.sort(key=lambda x: x[0])
+        clusters = []
+        for px, w, tag in struct_points:
+            if clusters and (px - clusters[-1]["max_px"]) <= tol:
+                clusters[-1]["items"].append((px, w, tag))
+                clusters[-1]["max_px"] = px
+            else:
+                clusters.append({"items": [(px, w, tag)], "max_px": px})
+
+        valid_clusters = []
+        for cl in clusters:
+            total_w = sum(it[1] for it in cl["items"])
+            if total_w < 2:
+                continue
+            avg_px = sum(it[0] * it[1] for it in cl["items"]) / total_w
+            tags = [it[2] for it in cl["items"]]
+            if "atap Flag/SBR" in tags:
+                lbl = "atap Flag/SBR"
+            elif "lantai Flag/RBS" in tags:
+                lbl = "lantai Flag/RBS"
+            elif "SBR" in tags:
+                lbl = "SBR"
+            elif "RBS" in tags:
+                lbl = "RBS"
+            else:
+                lbl = "resistance" if direction == "sell" else "support"
+            dist_from_ema9 = abs(avg_px - ema9)
+            valid_clusters.append((total_w, -dist_from_ema9, avg_px, lbl))
+
+        if valid_clusters:
+            valid_clusters.sort(reverse=True)
+            best_w, _, best_px, best_lbl = valid_clusters[0]
+            best_struct = (best_px, best_w, best_lbl)
+
+    # --- 2. Cek Magnet EMA 21 / EMA 50 di belakang EMA 9 ---
+    best_ema = None  # (level, name)
+    if direction == "sell":
+        if min_level <= ema21 <= min(max_level, ema9 + ema21_max_dist):
+            best_ema = (ema21, "EMA 21")
+        elif min_level <= ema50 <= min(max_level, ema9 + ema50_max_dist):
+            best_ema = (ema50, "EMA 50")
+    else:
+        if max(min_level, ema9 - ema21_max_dist) <= ema21 <= max_level:
+            best_ema = (ema21, "EMA 21")
+        elif max(min_level, ema9 - ema50_max_dist) <= ema50 <= max_level:
+            best_ema = (ema50, "EMA 50")
+
+    if best_struct is None and best_ema is None:
+        return None
+
+    # --- 3. Hitung Zona Area 2 (Magnet Kuat) yang presisi & tidak terlalu lebar ---
+    zone_pad = max(0.45, min(1.40, 0.30 * atr))
+    struct_band = max(0.35, min(0.85, 0.18 * atr))
+    max_zone_width = max(1.50, min(2.80, 0.50 * atr))
+
+    if direction == "sell":
+        if best_struct is not None and best_ema is not None:
+            s_px, _, s_lbl = best_struct
+            e_px, e_name = best_ema
+            if e_px >= s_px:
+                z_lo = max(min_level, s_px)
+                z_hi = min(max_level, e_px, z_lo + max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju {s_lbl} {s_px:.2f} &amp; arah {e_name} {e_px:.2f}"
+            else:
+                z_lo = max(min_level, e_px)
+                z_hi = min(max_level, s_px, z_lo + max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju {e_name} {e_px:.2f} &amp; {s_lbl} {s_px:.2f}"
+        elif best_ema is not None:
+            e_px, e_name = best_ema
+            z_lo = max(min_level, e_px - zone_pad)
+            z_hi = min(max_level, e_px + (0.25 * zone_pad))
+            reason = f"rawan tembus EMA 9 menuju magnet {e_name} {e_px:.2f}"
+        else:
+            s_px, _, s_lbl = best_struct
+            z_lo = max(min_level, s_px - (0.35 * struct_band))
+            z_hi = min(max_level, s_px + struct_band)
+            reason = f"rawan tembus EMA 9 menuju magnet {s_lbl} {s_px:.2f}"
+
+        inval_text = f" | batal &gt; SAR {psar:.2f}" if sar_guards else ""
+    else:
+        if best_struct is not None and best_ema is not None:
+            s_px, _, s_lbl = best_struct
+            e_px, e_name = best_ema
+            if e_px <= s_px:
+                z_hi = min(max_level, s_px)
+                z_lo = max(min_level, e_px, z_hi - max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju {s_lbl} {s_px:.2f} &amp; arah {e_name} {e_px:.2f}"
+            else:
+                z_hi = min(max_level, e_px)
+                z_lo = max(min_level, s_px, z_hi - max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju {e_name} {e_px:.2f} &amp; {s_lbl} {s_px:.2f}"
+        elif best_ema is not None:
+            e_px, e_name = best_ema
+            z_hi = min(max_level, e_px + zone_pad)
+            z_lo = max(min_level, e_px - (0.25 * zone_pad))
+            reason = f"rawan tembus EMA 9 menuju magnet {e_name} {e_px:.2f}"
+        else:
+            s_px, _, s_lbl = best_struct
+            z_hi = min(max_level, s_px + (0.35 * struct_band))
+            z_lo = max(min_level, s_px - struct_band)
+            reason = f"rawan tembus EMA 9 menuju magnet {s_lbl} {s_px:.2f}"
+
+        inval_text = f" | batal &lt; SAR {psar:.2f}" if sar_guards else ""
+
+    if z_lo > z_hi:
+        z_lo, z_hi = min(z_lo, z_hi), max(z_lo, z_hi)
+
+    return {
+        "z_lo": z_lo,
+        "z_hi": z_hi,
+        "reason": reason,
+        "inval_text": inval_text,
+    }
+
+
+def _format_entry_output(
+    area1_zone: str,
+    area1_note: str,
+    magnet: dict | None,
+) -> str:
+    """Format 1 area jika tidak ada magnet lebih kuat, atau 2 area jika magnet kuat terdeteksi."""
+    if magnet is None:
+        return f"{area1_zone} ({area1_note})"
+
+    area2_zone = _format_price_zone(magnet["z_lo"], magnet["z_hi"])
+    return (
+        f"\n• Area 1 (EMA 9): {area1_zone} ({area1_note})\n"
+        f"• Area 2 (Magnet Kuat): {area2_zone} ({magnet['reason']}{magnet['inval_text']})"
+    )
+
+
 def calculate_data_driven_entry(
     df: pd.DataFrame,
     signal_direction: str,
@@ -556,12 +845,17 @@ def calculate_data_driven_entry(
 ) -> str:
     """
     Tentukan titik / zona entri secara objektif dari data OHLC, struktur kotak, volatilitas ATR,
-    persentil koreksi empiris historis, keseimbangan body candle, dan posisi EMA 9/21/50.
+    persentil koreksi empiris historis, keseimbangan body candle, posisi EMA 9/21/50,
+    deteksi tren sangat curam, serta pemindaian magnet lebih kuat di belakang EMA 9.
 
     Prinsip utama:
-    - Pasar AKTIF (tidak sideways): selalu langsung berikan angka zona entri terbaik (area sekarang /
-      pullback dekat EMA 9), baik searah tren maupun lawan tren; hambatan EMA 21/50 ditampilkan sebagai
-      catatan tahanan/target waspada tanpa memaksa menunggu tembus.
+    - Pasar AKTIF (tidak sideways):
+      * Selalu berikan angka zona entri dekat EMA 9 (tanpa memaksa tunggu tembus EMA 21/50).
+      * Jika tren sedang SANGAT CURAM, beri keterangan eksplisit bahwa tren sangat curam sehingga
+        bisa langsung ambil di EMA 9.
+      * Jika terdeteksi magnet yang lebih kuat di belakang EMA 9 (SBR/RBS atau EMA 21/50 dalam
+        jangkauan wajar & di dalam SAR), tampilkan 2 area (Area 1 EMA 9 & Area 2 Magnet Kuat).
+        Jika tidak ada magnet lebih kuat, tampilkan 1 area saja.
     - Syarat "Tunggu breakout" hanya dipakai ketika pasar benar-benar berstatus SIDEWAYS.
 
     signal_kind: "sar_flip" | "sar_prealert" | "flag_prealert" | "flag_breakout"
@@ -584,8 +878,44 @@ def calculate_data_driven_entry(
     aligned_trend = (signal_direction == trend_dir)
     wall_note = _build_ema_wall_note(close_px, ema21, ema50, atr, signal_direction)
 
-    # 1. PRE-ALERT STRUKTUR ISTIRAHAT (Bull/Bear Flag M5 — selalu di pasar aktif)
-    # Langsung beri zona entri pullback dekat EMA 9 (tidak memaksa tunggu breakout)
+    # 0. Syarat "Tunggu breakout" HANYA keluar saat pasar benar-benar SIDEWAYS
+    if sideways:
+        if signal_kind == "sar_prealert":
+            if signal_direction == "buy":
+                safe_lvl = max(next_sar, max(box_high, high_px) + max(0.50, 0.25 * atr))
+                return (
+                    f"Tunggu breakout &gt; <b>{safe_lvl:.2f}</b> "
+                    f"(keluar sideways &amp; flip SAR di {next_sar:.2f})"
+                )
+            safe_lvl = min(next_sar, min(box_low, low_px) - max(0.50, 0.25 * atr))
+            return (
+                f"Tunggu breakout &lt; <b>{safe_lvl:.2f}</b> "
+                f"(keluar sideways &amp; flip SAR di {next_sar:.2f})"
+            )
+
+        if signal_direction == "buy":
+            bo_lvl = max(box_high + bo_margin, close_px + max(0.50, 0.20 * atr))
+            return (
+                f"Tunggu breakout &gt; <b>{bo_lvl:.2f}</b> "
+                f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
+            )
+        bo_lvl = min(box_low - bo_margin, close_px - max(0.50, 0.20 * atr))
+        return (
+            f"Tunggu breakout &lt; <b>{bo_lvl:.2f}</b> "
+            f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
+        )
+
+    # Pasar AKTIF: cek tren sangat curam & magnet lebih kuat di belakang EMA 9
+    is_steep = aligned_trend and _is_steep_trend(df, signal_direction)
+    magnet = _find_stronger_magnet_behind_ema9(
+        df=df,
+        direction=signal_direction,
+        signal_kind=signal_kind,
+        active_flag=active_flag,
+        is_steep=is_steep,
+    )
+
+    # 1. PRE-ALERT STRUKTUR ISTIRAHAT (Bull/Bear Flag M5)
     if signal_kind == "flag_prealert" and active_flag is not None:
         _, base_high, base_low, _ = active_flag
         band = max(0.60, min(1.50, 0.30 * atr))
@@ -607,8 +937,14 @@ def calculate_data_driven_entry(
                     z_lo, z_hi = min(z_lo, z_hi), max(z_lo, z_hi)
                 is_now = True
 
-            mode_label = "area sekarang / pullback EMA 9" if is_now else "limit pullback dekat EMA 9"
-            return f"{_format_price_zone(z_lo, z_hi)} ({mode_label}, batal jika jebol {base_low:.2f}{wall_note})"
+            if is_steep:
+                mode_label = "tren sangat curam — bisa langsung di EMA 9"
+            elif magnet is not None:
+                mode_label = "opsi cepat dekat EMA 9"
+            else:
+                mode_label = "area sekarang / pullback EMA 9" if is_now else "limit pullback dekat EMA 9"
+            batal_part = "" if magnet is not None else f", batal jika jebol {base_low:.2f}"
+            return _format_entry_output(_format_price_zone(z_lo, z_hi), f"{mode_label}{batal_part}{wall_note}", magnet)
 
         # signal_direction == "sell" (Bear Flag)
         ceil_safe = min(base_high, psar) - safety_pad
@@ -626,8 +962,14 @@ def calculate_data_driven_entry(
                 z_lo, z_hi = min(z_lo, z_hi), max(z_lo, z_hi)
             is_now = True
 
-        mode_label = "area sekarang / pullback EMA 9" if is_now else "limit pullback dekat EMA 9"
-        return f"{_format_price_zone(z_lo, z_hi)} ({mode_label}, batal jika tembus {base_high:.2f}{wall_note})"
+        if is_steep:
+            mode_label = "tren sangat curam — bisa langsung di EMA 9"
+        elif magnet is not None:
+            mode_label = "opsi cepat dekat EMA 9"
+        else:
+            mode_label = "area sekarang / pullback EMA 9" if is_now else "limit pullback dekat EMA 9"
+        batal_part = "" if magnet is not None else f", batal jika tembus {base_high:.2f}"
+        return _format_entry_output(_format_price_zone(z_lo, z_hi), f"{mode_label}{batal_part}{wall_note}", magnet)
 
     # 2. BREAKOUT LANJUT (Bull/Bear Flag sudah tembus kotak)
     if signal_kind == "flag_breakout":
@@ -635,54 +977,36 @@ def calculate_data_driven_entry(
         if prev_flag is not None:
             _, base_high, base_low, _ = prev_flag
             retest_pad = max(0.25, 0.15 * atr)
+            steep_prefix = "tren sangat curam — " if is_steep else ""
             if signal_direction == "buy":
                 dist_box = close_px - base_high
                 dist_ema9 = max(0.0, close_px - ema9)
                 if dist_box <= 0.40 * atr and dist_ema9 <= 0.85 * atr:
                     lo = max(ema9, base_high) if base_high <= close_px else max(ema9, close_px - retest_pad)
-                    return f"{_format_price_zone(lo, close_px)} (area sekarang / retest dekat EMA 9{wall_note})"
+                    note = f"{steep_prefix}bisa langsung di EMA 9 / area sekarang{wall_note}" if is_steep else f"area sekarang / retest dekat EMA 9{wall_note}"
+                    return _format_entry_output(_format_price_zone(lo, close_px), note, magnet)
                 if dist_ema9 > 1.00 * atr and ema9 < base_high:
                     anchor_lo = max(ema9, close_px - 1.15 * atr)
-                    return (
-                        f"{_format_price_zone(anchor_lo, base_high)} "
-                        f"(pullback ke EMA 9 / retest {base_high:.2f}, jangan kejar atas{wall_note})"
-                    )
-                return (
-                    f"{_format_price_zone(base_high, base_high + retest_pad)} "
-                    f"(retest batas {base_high:.2f} / EMA 9{wall_note})"
-                )
+                    note = f"{steep_prefix}pullback ke EMA 9 / retest {base_high:.2f}, jangan kejar atas{wall_note}"
+                    return _format_entry_output(_format_price_zone(anchor_lo, base_high), note, magnet)
+                note = f"{steep_prefix}retest batas {base_high:.2f} / EMA 9{wall_note}"
+                return _format_entry_output(_format_price_zone(base_high, base_high + retest_pad), note, magnet)
 
             dist_box = base_low - close_px
             dist_ema9 = max(0.0, ema9 - close_px)
             if dist_box <= 0.40 * atr and dist_ema9 <= 0.85 * atr:
                 hi = min(ema9, base_low) if base_low >= close_px else min(ema9, close_px + retest_pad)
-                return f"{_format_price_zone(close_px, hi)} (area sekarang / retest dekat EMA 9{wall_note})"
+                note = f"{steep_prefix}bisa langsung di EMA 9 / area sekarang{wall_note}" if is_steep else f"area sekarang / retest dekat EMA 9{wall_note}"
+                return _format_entry_output(_format_price_zone(close_px, hi), note, magnet)
             if dist_ema9 > 1.00 * atr and ema9 > base_low:
                 anchor_hi = min(ema9, close_px + 1.15 * atr)
-                return (
-                    f"{_format_price_zone(base_low, anchor_hi)} "
-                    f"(pullback ke EMA 9 / retest {base_low:.2f}, jangan kejar bawah{wall_note})"
-                )
-            return (
-                f"{_format_price_zone(base_low - retest_pad, base_low)} "
-                f"(retest batas {base_low:.2f} / EMA 9{wall_note})"
-            )
+                note = f"{steep_prefix}pullback ke EMA 9 / retest {base_low:.2f}, jangan kejar bawah{wall_note}"
+                return _format_entry_output(_format_price_zone(base_low, anchor_hi), note, magnet)
+            note = f"{steep_prefix}retest batas {base_low:.2f} / EMA 9{wall_note}"
+            return _format_entry_output(_format_price_zone(base_low - retest_pad, base_low), note, magnet)
 
     # 3. PRE-ALERT SAR M5 (aba-aba awal sebelum titik SAR flip)
     if signal_kind == "sar_prealert":
-        if sideways:
-            if signal_direction == "buy":
-                safe_lvl = max(next_sar, max(box_high, high_px) + max(0.50, 0.25 * atr))
-                return (
-                    f"Tunggu breakout &gt; <b>{safe_lvl:.2f}</b> "
-                    f"(keluar sideways &amp; flip SAR di {next_sar:.2f})"
-                )
-            safe_lvl = min(next_sar, min(box_low, low_px) - max(0.50, 0.25 * atr))
-            return (
-                f"Tunggu breakout &lt; <b>{safe_lvl:.2f}</b> "
-                f"(keluar sideways &amp; flip SAR di {next_sar:.2f})"
-            )
-
         pad = max(0.35, min(1.00, 0.25 * atr))
         if signal_direction == "buy":
             if close_px >= ema9:
@@ -693,41 +1017,28 @@ def calculate_data_driven_entry(
                 z_hi = min(ema9, next_sar)
                 if z_hi < close_px:
                     z_hi = close_px
-            return (
-                f"{_format_price_zone(z_lo, z_hi)} "
-                f"(area siap entri dekat EMA 9 | pemicu flip SAR di {next_sar:.2f}{wall_note})"
-            )
-
-        if close_px <= ema9:
-            z_lo = close_px
-            z_hi = min(ema9, close_px + max(0.80, 0.45 * atr))
         else:
-            z_lo = max(ema9, next_sar)
-            if z_lo > close_px:
+            if close_px <= ema9:
                 z_lo = close_px
-            z_hi = min(high_px, close_px + pad)
-        return (
-            f"{_format_price_zone(z_lo, z_hi)} "
-            f"(area siap entri dekat EMA 9 | pemicu flip SAR di {next_sar:.2f}{wall_note})"
+                z_hi = min(ema9, close_px + max(0.80, 0.45 * atr))
+            else:
+                z_lo = max(ema9, next_sar)
+                if z_lo > close_px:
+                    z_lo = close_px
+                z_hi = min(high_px, close_px + pad)
+
+        base_note = (
+            "tren sangat curam — bisa langsung di EMA 9"
+            if is_steep
+            else ("opsi cepat dekat EMA 9" if magnet is not None else "area siap entri dekat EMA 9")
+        )
+        return _format_entry_output(
+            _format_price_zone(z_lo, z_hi),
+            f"{base_note} | pemicu flip SAR di {next_sar:.2f}{wall_note}",
+            magnet,
         )
 
-    # 4. SAR M5 RESMI BERUBAH (atau simulasi TEST_MODE)
-    # 4a. Syarat "Tunggu breakout" HANYA keluar saat pasar benar-benar SIDEWAYS
-    if sideways:
-        if signal_direction == "buy":
-            bo_lvl = max(box_high + bo_margin, close_px + max(0.50, 0.20 * atr))
-            return (
-                f"Tunggu breakout &gt; <b>{bo_lvl:.2f}</b> "
-                f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
-            )
-        bo_lvl = min(box_low - bo_margin, close_px - max(0.50, 0.20 * atr))
-        return (
-            f"Tunggu breakout &lt; <b>{bo_lvl:.2f}</b> "
-            f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
-        )
-
-    # 4b. Pasar AKTIF -> langsung berikan zona entri terbaik (area sekarang / pullback dekat EMA 9)
-    # Hambatan EMA 21/50 ditampilkan sebagai catatan tahanan, bukan memblokir entri
+    # 4. SAR M5 RESMI BERUBAH (atau simulasi TEST_MODE) di pasar AKTIF
     bar_range = max(0.01, high_px - low_px)
     mid_body = (open_px + close_px) / 2.0
     q_target = 0.40 if aligned_trend else 0.45
@@ -737,19 +1048,30 @@ def calculate_data_driven_entry(
     if signal_direction == "buy":
         dist_ema9 = close_px - ema9
         sar_floor = psar + max(0.25, 0.15 * atr)
-        min_allowed = max(sar_floor, close_px - 1.15 * atr)
+        min_allowed = max(sar_floor, close_px - 1.25 * atr)
         if min_allowed > close_px:
             min_allowed = close_px - max(0.30, 0.15 * atr)
 
-        # Harga sudah menempel dekat EMA 9 (atau sedikit di bawahnya) -> langsung area sekarang / pullback EMA 9
         if dist_ema9 <= 0.35 * atr and bar_range <= 1.40 * atr:
-            if dist_ema9 >= 0:
-                lo = max(min_allowed, ema9)
+            lo = max(min_allowed, ema9) if dist_ema9 >= 0 else max(min_allowed, close_px - max(0.35, 0.20 * atr))
+            if is_steep:
+                note = f"tren sangat curam — bisa langsung di EMA 9{wall_note}"
+            elif magnet is not None:
+                note = f"opsi cepat / area sekarang dekat EMA 9{wall_note}"
             else:
-                lo = max(min_allowed, close_px - max(0.35, 0.20 * atr))
-            return f"{_format_price_zone(lo, close_px)} (area sekarang / pullback EMA 9{wall_note})"
+                note = f"area sekarang / pullback EMA 9{wall_note}"
+            return _format_entry_output(_format_price_zone(lo, close_px), note, magnet)
 
-        # Harga melar agak jauh di atas EMA 9 -> beri zona limit pullback dekat EMA 9
+        # Jika tren sangat curam & EMA 9 masih dalam jangkauan wajar, jangkarkan langsung di EMA 9
+        if is_steep and ema9 <= close_px and ema9 >= sar_floor and dist_ema9 <= 1.25 * atr:
+            z_lo = max(sar_floor, ema9)
+            z_hi = min(close_px, z_lo + max(0.55, min(1.20, 0.28 * atr)))
+            return _format_entry_output(
+                _format_price_zone(z_lo, z_hi),
+                f"tren sangat curam — bisa langsung di EMA 9{wall_note}",
+                magnet,
+            )
+
         candidates = [close_px - emp_retrace]
         if mid_body < close_px:
             candidates.append(mid_body)
@@ -760,22 +1082,44 @@ def calculate_data_driven_entry(
 
         z_lo = max(min_allowed, anchor - half_band)
         z_hi = min(close_px, anchor + half_band)
-        trend_tag = "searah tren" if aligned_trend else "lawan tren"
-        return f"{_format_price_zone(z_lo, z_hi)} (limit pullback dekat EMA 9, {trend_tag}{wall_note})"
+        if is_steep:
+            if abs(z_lo - ema9) <= max(1.00, 0.45 * atr):
+                note = f"tren sangat curam — bisa langsung di EMA 9{wall_note}"
+            else:
+                note = f"tren sangat curam — pullback cepat / tunggu EMA 9 di {ema9:.2f}{wall_note}"
+        elif magnet is not None:
+            note = f"opsi cepat dekat EMA 9{wall_note}"
+        else:
+            trend_tag = "searah tren" if aligned_trend else "lawan tren"
+            note = f"limit pullback dekat EMA 9, {trend_tag}{wall_note}"
+        return _format_entry_output(_format_price_zone(z_lo, z_hi), note, magnet)
 
     # signal_direction == "sell"
     dist_ema9 = ema9 - close_px
     sar_ceil = psar - max(0.25, 0.15 * atr)
-    max_allowed = min(sar_ceil, close_px + 1.15 * atr)
+    max_allowed = min(sar_ceil, close_px + 1.25 * atr)
     if max_allowed < close_px:
         max_allowed = close_px + max(0.30, 0.15 * atr)
 
     if dist_ema9 <= 0.35 * atr and bar_range <= 1.40 * atr:
-        if dist_ema9 >= 0:
-            hi = min(max_allowed, ema9)
+        hi = min(max_allowed, ema9) if dist_ema9 >= 0 else min(max_allowed, close_px + max(0.35, 0.20 * atr))
+        if is_steep:
+            note = f"tren sangat curam — bisa langsung di EMA 9{wall_note}"
+        elif magnet is not None:
+            note = f"opsi cepat / area sekarang dekat EMA 9{wall_note}"
         else:
-            hi = min(max_allowed, close_px + max(0.35, 0.20 * atr))
-        return f"{_format_price_zone(close_px, hi)} (area sekarang / pullback EMA 9{wall_note})"
+            note = f"area sekarang / pullback EMA 9{wall_note}"
+        return _format_entry_output(_format_price_zone(close_px, hi), note, magnet)
+
+    # Jika tren sangat curam & EMA 9 masih dalam jangkauan wajar, jangkarkan langsung di EMA 9
+    if is_steep and ema9 >= close_px and ema9 <= sar_ceil and dist_ema9 <= 1.25 * atr:
+        z_hi = min(sar_ceil, ema9)
+        z_lo = max(close_px, z_hi - max(0.55, min(1.20, 0.28 * atr)))
+        return _format_entry_output(
+            _format_price_zone(z_lo, z_hi),
+            f"tren sangat curam — bisa langsung di EMA 9{wall_note}",
+            magnet,
+        )
 
     candidates = [close_px + emp_retrace]
     if mid_body > close_px:
@@ -787,8 +1131,17 @@ def calculate_data_driven_entry(
 
     z_lo = max(close_px, anchor - half_band)
     z_hi = min(max_allowed, anchor + half_band)
-    trend_tag = "searah tren" if aligned_trend else "lawan tren"
-    return f"{_format_price_zone(z_lo, z_hi)} (limit pullback dekat EMA 9, {trend_tag}{wall_note})"
+    if is_steep:
+        if abs(z_hi - ema9) <= max(1.00, 0.45 * atr):
+            note = f"tren sangat curam — bisa langsung di EMA 9{wall_note}"
+        else:
+            note = f"tren sangat curam — pullback cepat / tunggu EMA 9 di {ema9:.2f}{wall_note}"
+    elif magnet is not None:
+        note = f"opsi cepat dekat EMA 9{wall_note}"
+    else:
+        trend_tag = "searah tren" if aligned_trend else "lawan tren"
+        note = f"limit pullback dekat EMA 9, {trend_tag}{wall_note}"
+    return _format_entry_output(_format_price_zone(z_lo, z_hi), note, magnet)
 
 
 # ==================== FILTER ANTI-SIDEWAYS M5 (10 CANDLE / 50 MENIT) ====================
@@ -1747,11 +2100,12 @@ def main():
             if is_sar_signal
             else ""
         )
+        entry_sep = "" if entry_text.startswith("\n") else " "
         msg = (
             f"{title}\n"
             f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
-            f"Titik Entri: {entry_text}\n\n"
+            f"Titik Entri {direction.upper()}:{entry_sep}{entry_text}\n\n"
             f"{dot2_line}"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
@@ -1785,11 +2139,12 @@ def main():
         sample_dot2 = assess_dot2_sar_potential(df, curr_dir, sideways=sideways)
         box_low = sw_info["box_low"]
         box_high = sw_info["box_high"]
+        sample_sep = "" if sample_entry.startswith("\n") else " "
         msg = (
             f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Struktur Istirahat + Notif Sideways)</b>\n"
             f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
-            f"Titik Entri ({curr_dir.upper()}): {sample_entry}\n\n"
+            f"Titik Entri {sample_dir.upper()}:{sample_sep}{sample_entry}\n\n"
             f"Simulasi Potensi Titik ke-2 ({curr_dir.upper()}): {sample_dot2}\n"
             f"Kotak 10 Candle: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
