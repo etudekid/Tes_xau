@@ -345,19 +345,20 @@ def add_indicators(df: pd.DataFrame):
 # ==================== FILTER ANTI-SIDEWAYS M5 ====================
 
 def is_sideways_m5(df: pd.DataFrame):
-    """Deteksi pasar M5 sideways/choppy agar sinyal SAR palsu tidak dikirim."""
+    """Deteksi pasar M5 sideways/choppy secara presisi agar sinyal SAR palsu langsung ditandai."""
     if len(df) < 35:
         return False, ""
 
     curr = df.iloc[-1]
-    atr = curr["atr"]
-    adx = curr["adx"]
-    if pd.isna(atr) or atr == 0:
+    atr = float(curr["atr"]) if not pd.isna(curr["atr"]) else 0.0
+    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
+    if atr <= 0:
         return False, ""
 
     recent10 = df.iloc[-10:]
     recent12 = df.iloc[-12:]
     prev_10 = df.iloc[-11]
+    prev_5 = df.iloc[-6]
 
     # 1. Cek SAR bolak-balik (whipsaw) pada 12 candle SEBELUM candle terakhir
     prior_sar = df["psar_bull"].iloc[-13:-1].tolist()
@@ -367,18 +368,26 @@ def is_sideways_m5(df: pd.DataFrame):
     if prior_sar_flips >= 3 or (prior_sar_flips >= 2 and adx < 20.0):
         return True, f"SAR bolak-balik ({prior_sar_flips}x flip dalam 1 jam terakhir)"
 
-    # 2. Cek harga mengocok EMA 21 + kemiringan EMA 21 datar
+    # 2. Cek harga mengocok EMA 21 + kemiringan EMA 21 datar + pita 3 EMA menyatu
     sides = [1 if c >= e else -1 for c, e in zip(recent10["close"], recent10["ema21"])]
     side_flips = sum(1 for i in range(1, len(sides)) if sides[i] != sides[i - 1])
     ema21_touches = sum(
         1 for lo, hi, e in zip(recent10["low"], recent10["high"], recent10["ema21"])
         if lo <= e <= hi
     )
-    ema21_move = abs(curr["ema21"] - prev_10["ema21"])
-    ema9_21_gap = abs(curr["ema9"] - curr["ema21"])
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+    ema21_move = abs(ema21 - float(prev_10["ema21"]))
+    ema21_move_5 = abs(ema21 - float(prev_5["ema21"]))
+    ema9_21_gap = abs(ema9 - ema21)
+    ema_ribbon = max(ema9, ema21, ema50) - min(ema9, ema21, ema50)
 
     flat_ema21 = ema21_move <= max(1.8, 0.85 * atr)
+    very_flat_ema21 = (ema21_move <= max(1.6, 0.65 * atr)) and (ema21_move_5 <= max(1.0, 0.35 * atr))
     tight_ema = ema9_21_gap <= max(1.5, 0.50 * atr)
+    very_tight_ema = ema9_21_gap <= max(1.0, 0.28 * atr)
+    tight_ribbon = ema_ribbon <= max(2.2, 0.65 * atr)
 
     if side_flips >= 4:
         return True, f"Whipsaw ekstrem EMA 21 ({side_flips}x potong dalam 50 menit)"
@@ -386,14 +395,47 @@ def is_sideways_m5(df: pd.DataFrame):
         return True, (
             f"EMA 21 datar & dikocok ({side_flips}x balik sisi, {ema21_touches}/10 candle sentuh)"
         )
+    if very_flat_ema21 and very_tight_ema and (side_flips >= 2 or ema21_touches >= 4):
+        return True, (
+            f"EMA 9-21 berimpit & datar (jarak {ema9_21_gap:.2f} poin, {ema21_touches}/10 candle sentuh EMA 21)"
+        )
+    if flat_ema21 and tight_ribbon and (side_flips >= 2 or ema21_touches >= 5):
+        return True, f"3 EMA menyatu & datar (lebar pita {ema_ribbon:.2f} poin)"
 
     # 3. Cek rentang gerak sempit (pasar mati) & ADX lemah
-    box_range = recent12["high"].max() - recent12["low"].min()
+    box_range = float(recent12["high"].max() - recent12["low"].min())
     if box_range < max(4.5, 2.2 * atr):
         return True, f"Rentang harga 1 jam terlalu sempit ({box_range:.2f} poin)"
 
     if adx < 18.0 and flat_ema21 and tight_ema:
         return True, f"Tren lemah/datar (ADX {adx:.1f}, jarak EMA 9-21 {ema9_21_gap:.2f} poin)"
+
+    return False, ""
+
+
+def _is_clean_breakout_from_sideways(df: pd.DataFrame) -> tuple[bool, str]:
+    """Cek apakah candle terakhir melakukan breakout solid keluar dari range 12 candle sebelumnya."""
+    if len(df) < 15:
+        return False, ""
+
+    curr = df.iloc[-1]
+    prev_box = df.iloc[-13:-1]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
+
+    candle_range = float(curr["high"] - curr["low"])
+    body = abs(float(curr["close"] - curr["open"]))
+    body_ratio = (body / candle_range) if candle_range > 0 else 0.0
+    if body_ratio < 0.55:
+        return False, ""
+
+    box_high = float(prev_box["high"].max())
+    box_low = float(prev_box["low"].min())
+    margin = max(0.80, 0.30 * atr)
+
+    if curr["close"] > curr["open"] and float(curr["close"]) >= (box_high + margin):
+        return True, f"Breakout NAIK tembus high sideways ({box_high:.2f})"
+    if curr["close"] < curr["open"] and float(curr["close"]) <= (box_low - margin):
+        return True, f"Breakout TURUN tembus low sideways ({box_low:.2f})"
 
     return False, ""
 
@@ -740,8 +782,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     2. Koreksi dulu sedikit (0.5 - 1.49 poin)
     3. Koreksi sedang (1.5 - 2.5 poin)
     4. Koreksi dalam (> 2.5 poin)
-    5. Retest EMA 9 (pengecualian candle 1 jemput EMA 9)
-    6. Jangan masuk
+    5. Jangan masuk (veto berat)
     """
     curr = df.iloc[-1]
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
@@ -768,13 +809,9 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
             break
 
     if direction == "buy":
-        same_color = curr["close"] > curr["open"]
         lead_wick = float(curr["high"] - max(curr["open"], curr["close"]))
         dist_ema9 = max(0.0, float(curr["close"] - curr["ema9"]))
         close_on_valid_side = curr["close"] >= curr["ema9"]
-        ema21_ahead = curr["ema21"] > curr["ema9"]
-        room_ema21_ok = (not ema21_ahead) or ((curr["ema21"] - curr["ema9"]) >= 3.5)
-        room_ema50_ok = (curr["ema50"] <= curr["ema9"]) or ((curr["ema50"] - curr["ema9"]) >= 3.5)
 
         aligned_3ema = (curr["ema9"] > curr["ema21"] > curr["ema50"]) and ema_gap_ok
         against_3ema = (curr["ema9"] < curr["ema21"] < curr["ema50"]) and (
@@ -795,13 +832,9 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
             or (curr["ema50"] > curr["close"] and 0.35 * atr < (curr["ema50"] - curr["close"]) <= 0.85 * atr)
         )
     else:
-        same_color = curr["close"] < curr["open"]
         lead_wick = float(min(curr["open"], curr["close"]) - curr["low"])
         dist_ema9 = max(0.0, float(curr["ema9"] - curr["close"]))
         close_on_valid_side = curr["close"] <= curr["ema9"]
-        ema21_ahead = curr["ema21"] < curr["ema9"]
-        room_ema21_ok = (not ema21_ahead) or ((curr["ema9"] - curr["ema21"]) >= 3.5)
-        room_ema50_ok = (curr["ema50"] >= curr["ema9"]) or ((curr["ema9"] - curr["ema50"]) >= 3.5)
 
         aligned_3ema = (curr["ema9"] < curr["ema21"] < curr["ema50"]) and ema_gap_ok
         against_3ema = (curr["ema9"] > curr["ema21"] > curr["ema50"]) and (
@@ -826,53 +859,25 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     wick_ratio = (lead_wick / candle_range) if candle_range > 0 else 0.0
     ext_ratio = dist_ema9 / atr
     size_ratio = candle_range / atr
-    sar_far = dist_sar >= max(10.0, 1.90 * atr)
     overextended = (ext_ratio >= 0.80) or (size_ratio >= 1.55)
 
-    # ---------- 1. CEK SYARAT VETO BERAT (TIDAK BISA DIKECUALIKAN) ----------
+    # ---------- 1. CEK SYARAT VETO BERAT ----------
     severe_veto = []
-    
+
     if (consec_same >= 4 and sar_ratio >= 2.80 and ext_ratio >= 0.80) or (
         sar_ratio >= 3.50 and ext_ratio >= 0.80
     ):
         severe_veto.append(
             f"kelelahan {consec_same} candle searah &amp; jarak SAR {dist_sar:.2f} poin ({sar_ratio:.1f}x ATR)"
         )
-        
+
     if sideways and body_ratio < 0.25:
         severe_veto.append("sideways dengan candle 1 ragu/doji")
 
-    # ---------- 2. CEK VETO WARNA / EKOR + PENGECUALIAN JEMPUT EMA 9 ----------
-    soft_veto = []
-    wick_veto = False
+    if severe_veto:
+        return f"⛔ <b>JANGAN MASUK</b> — {', '.join(severe_veto)}"
 
-    is_ema9_retest = (
-        (not severe_veto)
-        and bool(soft_veto)
-        and (not sideways)
-        and close_on_valid_side
-        and (dist_ema9 <= 0.35 * atr)
-        and room_ema21_ok
-        and room_ema50_ok
-        and (wick_ratio < 0.65)
-    )
-
-    if is_ema9_retest:
-        retest_notes = ["candle 1 jemput EMA 9"]
-        if ema21_ahead:
-            retest_notes.append(f"ruang ke EMA 21: {ema9_21_gap:.2f} poin")
-        if against_3ema:
-            retest_notes.append("waspada lawan 3 EMA")
-        return (
-            f"🟠 <b>RETEST EMA 9</b> — Tunggu pantulan di <b>EMA 9 ({curr['ema9']:.2f})</b> | "
-            f"({', '.join(retest_notes)})"
-        )
-
-    all_veto = severe_veto + soft_veto
-    if all_veto:
-        return f"⛔ <b>JANGAN MASUK</b> — {', '.join(all_veto)}"
-
-    # ---------- 3. ESTIMASI POIN KOREKSI DI TITIK KE-2 ----------
+    # ---------- 2. ESTIMASI POIN KOREKSI DI TITIK KE-2 ----------
     base_ratio = _historical_dot2_pullback_ratio(df)
     mult = 1.0
     notes = []
@@ -956,7 +961,7 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
         else f"Tunggu di <b>{target_ema}</b>"
     )
 
-    # ---------- 4. MAPPING KE 4 KATEGORI KOREKSI ----------
+    # ---------- 3. MAPPING KE 4 KATEGORI KOREKSI ----------
     if est_pb < 0.50:
         return (
             f"🟢 <b>LANGSUNG LANJUT {dir_word} (0 – 0,49 poin)</b> — "
@@ -996,449 +1001,6 @@ def format_candle_range_wib(dt_val: pd.Timestamp) -> str:
     return f"{dt_val.strftime('%d-%m-%Y %H:%M')}–{end_dt.strftime('%H:%M')} WIB"
 
 
-def _is_clean_breakout_from_sideways(df: pd.DataFrame) -> tuple[bool, str]:
-    """Cek apakah candle terakhir melakukan breakout solid keluar dari range 12 candle sebelumnya."""
-    if len(df) < 15:
-        return False, ""
-
-    curr = df.iloc[-1]
-    prev_box = df.iloc[-13:-1]
-    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
-
-    candle_range = float(curr["high"] - curr["low"])
-    body = abs(float(curr["close"] - curr["open"]))
-    body_ratio = (body / candle_range) if candle_range > 0 else 0.0
-    if body_ratio < 0.55:
-        return False, ""
-
-    box_high = float(prev_box["high"].max())
-    box_low = float(prev_box["low"].min())
-    margin = max(0.80, 0.30 * atr)
-
-    if curr["close"] > curr["open"] and float(curr["close"]) >= (box_high + margin):
-        return True, f"Breakout NAIK tembus high sideways ({box_high:.2f})"
-    if curr["close"] < curr["open"] and float(curr["close"]) <= (box_low - margin):
-        return True, f"Breakout TURUN tembus low sideways ({box_low:.2f})"
-
-    return False, ""
-
-
-def _get_sar_dot_number(df: pd.DataFrame, idx: int) -> int:
-    """Hitung posisi titik SAR ke berapa pada indeks candle tertentu."""
-    curr_bull = bool(df.iloc[idx]["psar_bull"])
-    dot_num = 1
-    for k in range(idx - 1, max(-1, idx - 15), -1):
-        if bool(df.iloc[k]["psar_bull"]) == curr_bull:
-            dot_num += 1
-        else:
-            break
-    return dot_num
-
-
-def _is_ema9_pullback_bar(df: pd.DataFrame, idx: int) -> tuple[bool, str, int]:
-    """Cek apakah candle pada indeks `idx` adalah candle konfirmasi menolak EMA 9 searah tren."""
-    if idx < 2:
-        return False, "", 0
-
-    curr = df.iloc[idx]
-    prev = df.iloc[idx - 1]
-    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
-    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
-    if adx < 16.0:
-        return False, "", 0
-
-    dot_num = _get_sar_dot_number(df, idx)
-    if dot_num < 2 or dot_num > 20:
-        return False, "", dot_num
-
-    candle_range = float(curr["high"] - curr["low"])
-    if candle_range <= 0 or candle_range > (1.80 * atr):
-        return False, "", dot_num
-
-    curr_bull = bool(curr["psar_bull"])
-    ema9 = float(curr["ema9"])
-    ema21 = float(curr["ema21"])
-    ema50 = float(curr["ema50"])
-    prev_ema9 = float(prev["ema9"])
-    open_px = float(curr["open"])
-    high_px = float(curr["high"])
-    low_px = float(curr["low"])
-    close_px = float(curr["close"])
-
-    if not curr_bull:
-        # Tren turun (SELL): candle konfirmasi MERAH menyentuh & tutup di bawah EMA 9
-        is_confirm_red = close_px < open_px
-        ema_ok = (
-            ema9 < ema21
-            and ema9 < ema50
-            and ema9 < prev_ema9
-            and ema21 <= (ema50 + 0.35 * atr)
-        )
-        touched_ema9 = high_px >= (ema9 - 0.20 * atr)
-        held_below = (
-            close_px < ema9
-            and close_px <= ema21
-            and close_px < ema50
-            and high_px <= (ema50 + 0.35 * atr)
-        )
-        not_too_far = (ema9 - close_px) <= (1.10 * atr)
-        if is_confirm_red and ema_ok and touched_ema9 and held_below and not_too_far:
-            return True, "sell", dot_num
-    else:
-        # Tren naik (BUY): candle konfirmasi HIJAU menyentuh & tutup di atas EMA 9
-        is_confirm_green = close_px > open_px
-        ema_ok = (
-            ema9 > ema21
-            and ema9 > ema50
-            and ema9 > prev_ema9
-            and ema21 >= (ema50 - 0.35 * atr)
-        )
-        touched_ema9 = low_px <= (ema9 + 0.20 * atr)
-        held_above = (
-            close_px > ema9
-            and close_px >= ema21
-            and close_px > ema50
-            and low_px >= (ema50 - 0.35 * atr)
-        )
-        not_too_far = (close_px - ema9) <= (1.10 * atr)
-        if is_confirm_green and ema_ok and touched_ema9 and held_above and not_too_far:
-            return True, "buy", dot_num
-
-    return False, "", dot_num
-
-
-def _has_clean_ema21_separation(df_slice: pd.DataFrame, direction: str) -> bool:
-    """Cek apakah 3 candle terakhir bersih di satu sisi EMA 21 & EMA 21 melengkung searah tren."""
-    if len(df_slice) < 4:
-        return False
-
-    recent3 = df_slice.iloc[-3:]
-    e1 = float(df_slice.iloc[-1]["ema21"])
-    e2 = float(df_slice.iloc[-2]["ema21"])
-    e3 = float(df_slice.iloc[-3]["ema21"])
-
-    if direction == "sell":
-        clean_side = all(float(row["high"]) < float(row["ema21"]) for _, row in recent3.iterrows())
-        sloping = (e1 < e2) and (e2 < e3)
-        return clean_side and sloping
-
-    clean_side = all(float(row["low"]) > float(row["ema21"]) for _, row in recent3.iterrows())
-    sloping = (e1 > e2) and (e2 > e3)
-    return clean_side and sloping
-
-
-def _can_trigger_ema9_pullback(
-    df_slice: pd.DataFrame, sideways: bool, sw_reason: str
-) -> tuple[bool, str, int]:
-    """Cek syarat Pantulan EMA 9 termasuk pelonggaran jika 3 candle sudah bersih di luar EMA 21."""
-    curr_idx = len(df_slice) - 1
-    ok, direction, dot_num = _is_ema9_pullback_bar(df_slice, curr_idx)
-    if not ok:
-        return False, "", dot_num
-
-    if sideways:
-        adx = float(df_slice.iloc[-1]["adx"]) if not pd.isna(df_slice.iloc[-1]["adx"]) else 0.0
-        ema21_clean = _has_clean_ema21_separation(df_slice, direction)
-        allow_override = ema21_clean and (("EMA 21" in sw_reason) or (adx >= 18.0))
-        if not allow_override:
-            return False, "", dot_num
-
-    return True, direction, dot_num
-
-def _can_trigger_ema9_prealert(df: pd.DataFrame, idx: int, sideways: bool):
-    """Pre-Alert tepat saat tren sudah merenggang & candle koreksi merapat ke zona EMA 9-21."""
-    if sideways or idx < 6:
-        return False, "", 0
-
-    curr = df.iloc[idx]
-    prev = df.iloc[idx - 1]
-    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
-    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
-    if adx < 15.0:
-        return False, "", 0
-
-    dot_num = _get_sar_dot_number(df, idx)
-    if dot_num < 2 or dot_num > 20:
-        return False, "", dot_num
-
-    candle_range = float(curr["high"]) - float(curr["low"])
-    if candle_range <= 0 or candle_range > (2.20 * atr):
-        return False, "", dot_num
-
-    curr_bull = bool(curr["psar_bull"])
-    ema9 = float(curr["ema9"])
-    ema21 = float(curr["ema21"])
-    ema50 = float(curr["ema50"])
-    ema9_3ago = float(df.iloc[idx - 3]["ema9"])
-    prev_ema21 = float(prev["ema21"])
-    ema21_5ago = float(df.iloc[idx - 5]["ema21"])
-    prev_high = float(prev["high"])
-    prev_low = float(prev["low"])
-    open_px = float(curr["open"])
-    high_px = float(curr["high"])
-    low_px = float(curr["low"])
-    close_px = float(curr["close"])
-
-    # Wajib EMA 9 & 21 sudah merenggang dan EMA 21 miring, dengan plafon saat ATR besar
-    min_ema_gap = max(1.20, min(1.80, 0.35 * atr))
-    min_ema21_slope = max(0.90, min(1.40, 0.25 * atr))
-
-    # Batas ketat agar tidak bunyi saat harga masih jauh dari EMA 9
-    max_touch_gap = max(1.20, min(2.00, 0.35 * atr))
-    max_close_gap = max(1.80, min(2.50, 0.50 * atr))
-
-    if not curr_bull:
-        ema_spread_ok = (ema21 - ema9) >= min_ema_gap
-        ema21_sloping = (ema21_5ago - ema21) >= min_ema21_slope and ema21 < prev_ema21
-        ema_ok = (
-            ema_spread_ok
-            and ema21_sloping
-            and ema9 <= (ema50 + 0.30 * atr)
-            and ema9 < ema9_3ago
-            and ema21 <= (ema50 + 0.50 * atr)
-        )
-        held_zone = (
-            close_px < ema21
-            and close_px < ema50
-            and high_px <= (ema50 + 0.35 * atr)
-        )
-        approaching = (close_px >= open_px) or (high_px > prev_high)
-        near_ema9_touch = high_px >= (ema9 - max_touch_gap)
-        near_ema9_close = (ema9 - close_px) <= max_close_gap
-
-        if ema_ok and held_zone and approaching and near_ema9_touch and near_ema9_close:
-            return True, "sell", dot_num
-    else:
-        ema_spread_ok = (ema9 - ema21) >= min_ema_gap
-        ema21_sloping = (ema21 - ema21_5ago) >= min_ema21_slope and ema21 > prev_ema21
-        ema_ok = (
-            ema_spread_ok
-            and ema21_sloping
-            and ema9 >= (ema50 - 0.30 * atr)
-            and ema9 > ema9_3ago
-            and ema21 >= (ema50 - 0.50 * atr)
-        )
-        held_zone = (
-            close_px > ema21
-            and close_px > ema50
-            and low_px >= (ema50 - 0.35 * atr)
-        )
-        approaching = (close_px <= open_px) or (low_px < prev_low)
-        near_ema9_touch = low_px <= (ema9 + max_touch_gap)
-        near_ema9_close = (close_px - ema9) <= max_close_gap
-
-        if ema_ok and held_zone and approaching and near_ema9_touch and near_ema9_close:
-            return True, "buy", dot_num
-
-    return False, "", dot_num
-
-
-def _can_trigger_ema9_pinbar(df: pd.DataFrame, idx: int, sideways: bool):
-    """Deteksi candle penolakan (pin bar) yang menyentuh EMA 9 & tutup searah tren."""
-    if idx < 2:
-        return False, "", 0
-
-    curr = df.iloc[idx]
-    prev = df.iloc[idx - 1]
-    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
-    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
-    if adx < 13.0:
-        return False, "", 0
-
-    dot_num = _get_sar_dot_number(df, idx)
-    if dot_num < 2 or dot_num > 20:
-        return False, "", dot_num
-
-    candle_range = float(curr["high"]) - float(curr["low"])
-    if candle_range <= 0 or candle_range > (2.20 * atr):
-        return False, "", dot_num
-
-    curr_bull = bool(curr["psar_bull"])
-    ema9 = float(curr["ema9"])
-    ema21 = float(curr["ema21"])
-    ema50 = float(curr["ema50"])
-    prev_ema9 = float(prev["ema9"])
-    prev_close = float(prev["close"])
-    prev_ema21 = float(prev["ema21"])
-    prev_ema50 = float(prev["ema50"])
-    open_px = float(curr["open"])
-    high_px = float(curr["high"])
-    low_px = float(curr["low"])
-    close_px = float(curr["close"])
-
-    if not curr_bull:
-        escaped_sw = (
-            close_px < ema21
-            and close_px < ema50
-            and prev_close < prev_ema21
-            and prev_close < prev_ema50
-            and ema9 < prev_ema9
-        )
-        if sideways and not escaped_sw:
-            return False, "", dot_num
-
-        ema_ok = (
-            ema9 < ema21
-            and ema9 <= (ema50 + 0.30 * atr)
-            and ema9 < prev_ema9
-            and ema21 <= (ema50 + 0.50 * atr)
-        )
-        touched_ema9 = high_px >= (ema9 - 0.20 * atr)
-        upper_wick = high_px - max(open_px, close_px)
-        is_pinbar = (upper_wick >= 0.45 * candle_range) and (close_px < ema9)
-        held_zone = (
-            close_px < ema21
-            and close_px < ema50
-            and high_px <= (ema50 + 0.35 * atr)
-        )
-        if ema_ok and touched_ema9 and is_pinbar and held_zone:
-            return True, "sell", dot_num
-    else:
-        escaped_sw = (
-            close_px > ema21
-            and close_px > ema50
-            and prev_close > prev_ema21
-            and prev_close > prev_ema50
-            and ema9 > prev_ema9
-        )
-        if sideways and not escaped_sw:
-            return False, "", dot_num
-
-        ema_ok = (
-            ema9 > ema21
-            and ema9 >= (ema50 - 0.30 * atr)
-            and ema9 > prev_ema9
-            and ema21 >= (ema50 - 0.50 * atr)
-        )
-        touched_ema9 = low_px <= (ema9 + 0.20 * atr)
-        lower_wick = min(open_px, close_px) - low_px
-        is_pinbar = (lower_wick >= 0.45 * candle_range) and (close_px > ema9)
-        held_zone = (
-            close_px > ema21
-            and close_px > ema50
-            and low_px >= (ema50 - 0.35 * atr)
-        )
-        if ema_ok and touched_ema9 and is_pinbar and held_zone:
-            return True, "buy", dot_num
-
-    return False, "", dot_num
-
-
-def detect_ema9_pullback_m5(df: pd.DataFrame, sideways: bool, sw_reason: str = ""):
-    """Deteksi Pre-Alert kesiapan tren dan konfirmasi pantulan EMA 9 (reguler / pin bar)."""
-    if len(df) < 15:
-        return None
-
-    curr_idx = len(df) - 1
-    curr = df.iloc[curr_idx]
-    ema9 = float(curr["ema9"])
-    ema21 = float(curr["ema21"])
-    ema50 = float(curr["ema50"])
-    close_px = float(curr["close"])
-    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and float(curr["atr"]) > 0) else 1.0
-
-    # --- TAHAP 2: KONFIRMASI PANTULAN EMA 9 (CANDLE RETEST / EKSEKUSI) ---
-    ok, direction, dot_num = _can_trigger_ema9_pullback(df, sideways, sw_reason)
-    is_pinbar_confirm = False
-    if not ok:
-        ok, direction, dot_num = _can_trigger_ema9_pinbar(df, curr_idx, sideways)
-        is_pinbar_confirm = ok
-
-    if ok:
-        start_check = max(14, curr_idx - min(max(dot_num - 2, 0), 4))
-        for prev_idx in range(curr_idx - 1, start_check - 1, -1):
-            prev_df = df.iloc[: prev_idx + 1]
-            prev_sw, prev_sw_reason = is_sideways_m5(prev_df)
-            if prev_sw:
-                prev_bo, _ = _is_clean_breakout_from_sideways(prev_df)
-                if prev_bo:
-                    prev_sw = False
-            prev_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_sw, prev_sw_reason)
-            prev_pin, _, _ = _can_trigger_ema9_pinbar(prev_df, len(prev_df) - 1, prev_sw)
-            if prev_ok or prev_pin:
-                return None
-
-        dist_ema9 = abs(close_px - ema9)
-        is_near_ema9 = dist_ema9 <= max(1.80, 0.50 * atr)
-
-        if direction == "sell":
-            candle_desc = (
-                "Candle penolakan (pin bar) selesai menyentuh EMA 9 & tutup di bawah EMA 9/21/50."
-                if is_pinbar_confirm
-                else "Candle konfirmasi MERAH selesai memantul dari EMA 9 & tertahan di bawah EMA 21/50."
-            )
-            if is_near_ema9:
-                title = "🎯 <b>PANTULAN EMA 9 — AMAN MASUK SELL</b>"
-                entry_status = f"<b>✅ AMAN LANGSUNG MASUK</b> (dekat EMA 9: {ema9:.2f}, selisih {dist_ema9:.2f} poin)"
-            else:
-                title = "🎯 <b>PANTULAN EMA 9 — SIAP SELL (TUNGGU RETEST)</b>"
-                entry_status = f"<b>⚠️ JARAK SUDAH MELAR — Tunggu retest EMA 9 ({ema9:.2f})</b> (selisih {dist_ema9:.2f} poin)"
-            detail = (
-                f"{candle_desc}\n"
-                f"Posisi Tren: <b>Titik SAR ke-{dot_num} (SELL)</b>\n"
-                f"Status Entri: {entry_status}\n"
-                f"Batas Batal: batal jika candle berikutnya tutup di atas EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
-            )
-            return title, detail, direction
-        else:
-            candle_desc = (
-                "Candle penolakan (pin bar) selesai menyentuh EMA 9 & tutup di atas EMA 9/21/50."
-                if is_pinbar_confirm
-                else "Candle konfirmasi HIJAU selesai memantul dari EMA 9 & tertahan di atas EMA 21/50."
-            )
-            if is_near_ema9:
-                title = "🎯 <b>PANTULAN EMA 9 — AMAN MASUK BUY</b>"
-                entry_status = f"<b>✅ AMAN LANGSUNG MASUK</b> (dekat EMA 9: {ema9:.2f}, selisih {dist_ema9:.2f} poin)"
-            else:
-                title = "🎯 <b>PANTULAN EMA 9 — SIAP BUY (TUNGGU RETEST)</b>"
-                entry_status = f"<b>⚠️ JARAK SUDAH MELAR — Tunggu retest EMA 9 ({ema9:.2f})</b> (selisih {dist_ema9:.2f} poin)"
-            detail = (
-                f"{candle_desc}\n"
-                f"Posisi Tren: <b>Titik SAR ke-{dot_num} (BUY)</b>\n"
-                f"Status Entri: {entry_status}\n"
-                f"Batas Batal: batal jika candle berikutnya tutup di bawah EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
-            )
-            return title, detail, direction
-
-    # --- TAHAP 1: PRE-ALERT KESIAPAN TREN (1 CANDLE LEBIH AWAL) ---
-    pre_ok, pre_dir, pre_dot = _can_trigger_ema9_prealert(df, curr_idx, sideways)
-    if pre_ok:
-        pre_start = max(14, curr_idx - 4)
-        for prev_idx in range(curr_idx - 1, pre_start - 1, -1):
-            prev_df = df.iloc[: prev_idx + 1]
-            prev_sw, prev_sw_reason = is_sideways_m5(prev_df)
-            if prev_sw:
-                prev_bo, _ = _is_clean_breakout_from_sideways(prev_df)
-                if prev_bo:
-                    prev_sw = False
-            p_ok, _, _ = _can_trigger_ema9_prealert(prev_df, len(prev_df) - 1, prev_sw)
-            c_ok, _, _ = _can_trigger_ema9_pullback(prev_df, prev_sw, prev_sw_reason)
-            r_ok, _, _ = _can_trigger_ema9_pinbar(prev_df, len(prev_df) - 1, prev_sw)
-            if p_ok or c_ok or r_ok:
-                return None
-
-        if pre_dir == "sell":
-            title = "👀 <b>PRE-ALERT PANTULAN EMA 9 — SIAP PANTAU SELL</b>"
-            detail = (
-                f"Struktur tren SELL rapi & harga dalam jangkauan <b>EMA 9 ({ema9:.2f})</b>.\n"
-                f"Posisi Tren: <b>Titik SAR ke-{pre_dot} (SELL)</b>\n"
-                f"Aksi: Buka chart & bersiap jika candle berikutnya retest lalu ditolak di area EMA 9 (jika langsung lanjut turun tanpa retest, biarkan).\n"
-                f"Batas Batal: batal jika tembus ke atas EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
-            )
-            return title, detail, pre_dir
-        else:
-            title = "👀 <b>PRE-ALERT PANTULAN EMA 9 — SIAP PANTAU BUY</b>"
-            detail = (
-                f"Struktur tren BUY rapi & harga dalam jangkauan <b>EMA 9 ({ema9:.2f})</b>.\n"
-                f"Posisi Tren: <b>Titik SAR ke-{pre_dot} (BUY)</b>\n"
-                f"Aksi: Buka chart & bersiap jika candle berikutnya retest lalu memantul di area EMA 9 (jika langsung lanjut naik tanpa retest, biarkan).\n"
-                f"Batas Batal: batal jika jebol ke bawah EMA 21 ({ema21:.2f}) / EMA 50 ({ema50:.2f})"
-            )
-            return title, detail, pre_dir
-
-    return None
-
-
 def main():
     df_raw = get_xau_data(interval=INTERVAL, outputsize=400)
     df, next_sar = add_indicators(df_raw)
@@ -1454,15 +1016,12 @@ def main():
 
     active_flag = _check_flag_setup(df)
 
-    # Urutan prioritas: Struktur Istirahat -> SAR Titik ke-1/Pre-Alert -> Pantulan EMA 9
+    # Urutan prioritas: Struktur Istirahat (Bull/Bear Flag) -> SAR Titik ke-1 / Pre-Alert SAR
     signal = None
+    if not sideways:
+        signal = detect_rest_structure_m5(df)
     if signal is None:
         signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag)
-    if signal is None:
-        signal = detect_ema9_pullback_m5(df, sideways=sideways, sw_reason=sw_reason)
-        if signal is not None and sideways:
-            sideways = False
-            breakout_note = "3 candle bersih di luar EMA 21 & EMA 21 melengkung searah tren"
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
@@ -1481,7 +1040,7 @@ def main():
         sw_text = "✅ TIDAK SIDEWAYS (Pasar Aktif)"
 
     sw_banner = f"⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b> ({sw_reason})\n" if sideways else ""
-    
+
     atr_val = float(curr["atr"])
     if atr_val < 4.0:
         atr_label = "<b>(Jauh)</b>"
@@ -1489,14 +1048,14 @@ def main():
         atr_label = "<b>(Normal)</b>"
     else:
         atr_label = "<b>(Rapat)</b>"
-        
+
     if signal:
         title, detail, direction = signal
-        is_ema9_signal = "PANTULAN EMA 9" in title
+        is_sar_signal = "SAR M5" in title
         dot2_line = (
-            ""
-            if is_ema9_signal
-            else f"Potensi Titik ke-2 SAR: {assess_dot2_sar_potential(df, direction, sideways=sideways)}\n"
+            f"Potensi Titik ke-2 SAR: {assess_dot2_sar_potential(df, direction, sideways=sideways)}\n"
+            if is_sar_signal
+            else ""
         )
         msg = (
             f"{title}\n"
@@ -1520,8 +1079,8 @@ def main():
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
         sample_dot2 = assess_dot2_sar_potential(df, curr_dir, sideways=sideways)
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Flag + EMA 9)</b>\n"
-            f"Tidak ada sinyal SAR, Struktur Istirahat, maupun Pantulan EMA 9 pada candle M5 terbaru.\n\n"
+            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Struktur Istirahat)</b>\n"
+            f"Tidak ada sinyal SAR maupun Struktur Istirahat pada candle M5 terbaru.\n\n"
             f"Simulasi Potensi Titik ke-2 ({curr_dir.upper()}): {sample_dot2}\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
