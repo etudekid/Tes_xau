@@ -604,17 +604,20 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
     """
     Deteksi:
     1. SAR RESMI BERUBAH (titik pertama muncul di sisi berlawanan)
-    2. PRE-ALERT SAR AKAN BERUBAH (posisi garis hijau: harga sudah tipis di depan Next SAR)
+    2. PRE-ALERT SAR AKAN BERUBAH (2 lapis):
+       - Lapis 1 (dekat): jarak <= 0.65 * ATR (batas 1.2 - 4.0 poin)
+       - Lapis 2 (aba-aba awal): jarak <= 1.35 * ATR (batas 3.5 - 5.0 poin)
+         jika warna candle searah calon flip & Close sudah menyeberang EMA 9
     """
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
     prev2 = df.iloc[-3]
 
-    atr = curr["atr"]
-    if pd.isna(atr) or atr == 0:
+    atr = float(curr["atr"]) if not pd.isna(curr["atr"]) else 0.0
+    if atr <= 0:
         return None
 
-    prev1_atr = prev1["atr"] if (not pd.isna(prev1["atr"]) and prev1["atr"] > 0) else atr
+    prev1_atr = float(prev1["atr"]) if (not pd.isna(prev1["atr"]) and prev1["atr"] > 0) else atr
     curr_bull = bool(curr["psar_bull"])
     prev1_bull = bool(prev1["psar_bull"])
 
@@ -633,9 +636,11 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
             "sell",
         )
 
-    # --- 2. PRE-ALERT (GARIS HIJAU): SAR AKAN SEGERA BERUBAH ---
-    pre_flip_limit = min(4.0, max(1.2, 0.65 * atr))
-    prev1_pre_limit = min(4.0, max(1.2, 0.65 * prev1_atr))
+    # --- 2. PRE-ALERT (2 LAPIS): SAR AKAN SEGERA BERUBAH ---
+    near_limit = min(4.0, max(1.2, 0.65 * atr))
+    early_limit = min(5.0, max(3.5, 1.35 * atr))
+    prev1_near_limit = min(4.0, max(1.2, 0.65 * prev1_atr))
+    prev1_early_limit = min(5.0, max(3.5, 1.35 * prev1_atr))
 
     # A. SAR saat ini masih SELL (di atas), harga mendekati Next SAR -> AKAN BERUBAH KE BUY
     if not curr_bull:
@@ -643,29 +648,48 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
             print("Pre-Alert SAR BUY ditahan: struktur Bear Flag masih aktif.")
             return None
 
-        dist_to_flip = next_sar - curr["close"]
-        prev_dist = curr["psar"] - prev1["close"]
+        dist_to_flip = next_sar - float(curr["close"])
+        prev_dist = float(curr["psar"]) - float(prev1["close"])
         approaching = (
             (curr["close"] >= curr["open"])
             or (curr["high"] >= prev1["high"])
             or (dist_to_flip < prev_dist)
         )
 
-        prev1_already_pre = (
-            (not prev1_bull)
-            and (0 < prev_dist <= prev1_pre_limit)
-            and (
-                (prev1["close"] >= prev1["open"])
-                or (prev1["high"] >= prev2["high"])
-                or (prev_dist < (prev1["psar"] - prev2["close"]))
-            )
+        near_hit = 0 < dist_to_flip <= near_limit
+        early_hit = (
+            (0 < dist_to_flip <= early_limit)
+            and (curr["close"] > curr["open"])
+            and (curr["close"] > curr["ema9"])
         )
 
-        if (0 < dist_to_flip <= pre_flip_limit) and approaching and not prev1_already_pre:
+        prev1_approaching = (
+            (prev1["close"] >= prev1["open"])
+            or (prev1["high"] >= prev2["high"])
+            or (prev_dist < (float(prev1["psar"]) - float(prev2["close"])))
+        )
+        prev1_near_hit = 0 < prev_dist <= prev1_near_limit
+        prev1_early_hit = (
+            (0 < prev_dist <= prev1_early_limit)
+            and (prev1["close"] > prev1["open"])
+            and (prev1["close"] > prev1["ema9"])
+        )
+        prev1_already_pre = (not prev1_bull) and prev1_approaching and (prev1_near_hit or prev1_early_hit)
+
+        if (near_hit or early_hit) and approaching and not prev1_already_pre:
+            if near_hit:
+                detail = (
+                    f"SAR masih di atas, tapi jarak ke titik balik tinggal <b>{dist_to_flip:.2f} poin</b> "
+                    f"(tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke BUY)."
+                )
+            else:
+                detail = (
+                    f"Candle tutup HIJAU di atas EMA 9 ({curr['ema9']:.2f}) & jarak ke titik balik SAR tinggal "
+                    f"<b>{dist_to_flip:.2f} poin</b> (tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke BUY)."
+                )
             return (
                 "🟡 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE BUY</b>",
-                f"SAR masih di atas, tapi jarak ke titik balik tinggal <b>{dist_to_flip:.2f} poin</b> "
-                f"(tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke BUY).",
+                detail,
                 "buy",
             )
 
@@ -675,29 +699,48 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
             print("Pre-Alert SAR SELL ditahan: struktur Bull Flag masih aktif.")
             return None
 
-        dist_to_flip = curr["close"] - next_sar
-        prev_dist = prev1["close"] - curr["psar"]
+        dist_to_flip = float(curr["close"]) - next_sar
+        prev_dist = float(prev1["close"]) - float(curr["psar"])
         approaching = (
             (curr["close"] <= curr["open"])
             or (curr["low"] <= prev1["low"])
             or (dist_to_flip < prev_dist)
         )
 
-        prev1_already_pre = (
-            prev1_bull
-            and (0 < prev_dist <= prev1_pre_limit)
-            and (
-                (prev1["close"] <= prev1["open"])
-                or (prev1["low"] <= prev2["low"])
-                or (prev_dist < (prev2["close"] - prev1["psar"]))
-            )
+        near_hit = 0 < dist_to_flip <= near_limit
+        early_hit = (
+            (0 < dist_to_flip <= early_limit)
+            and (curr["close"] < curr["open"])
+            and (curr["close"] < curr["ema9"])
         )
 
-        if (0 < dist_to_flip <= pre_flip_limit) and approaching and not prev1_already_pre:
+        prev1_approaching = (
+            (prev1["close"] <= prev1["open"])
+            or (prev1["low"] <= prev2["low"])
+            or (prev_dist < (float(prev2["close"]) - float(prev1["psar"])))
+        )
+        prev1_near_hit = 0 < prev_dist <= prev1_near_limit
+        prev1_early_hit = (
+            (0 < prev_dist <= prev1_early_limit)
+            and (prev1["close"] < prev1["open"])
+            and (prev1["close"] < prev1["ema9"])
+        )
+        prev1_already_pre = prev1_bull and prev1_approaching and (prev1_near_hit or prev1_early_hit)
+
+        if (near_hit or early_hit) and approaching and not prev1_already_pre:
+            if near_hit:
+                detail = (
+                    f"SAR masih di bawah, tapi jarak ke titik balik tinggal <b>{dist_to_flip:.2f} poin</b> "
+                    f"(tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke SELL)."
+                )
+            else:
+                detail = (
+                    f"Candle tutup MERAH di bawah EMA 9 ({curr['ema9']:.2f}) & jarak ke titik balik SAR tinggal "
+                    f"<b>{dist_to_flip:.2f} poin</b> (tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke SELL)."
+                )
             return (
                 "🟠 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE SELL</b>",
-                f"SAR masih di bawah, tapi jarak ke titik balik tinggal <b>{dist_to_flip:.2f} poin</b> "
-                f"(tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke SELL).",
+                detail,
                 "sell",
             )
 
