@@ -479,7 +479,12 @@ def calculate_data_driven_entry(
 ) -> str:
     """
     Tentukan titik / zona entri secara objektif dari data OHLC, struktur kotak, volatilitas ATR,
-    persentil koreksi empiris historis, keseimbangan body candle, dan hambatan EMA di depan.
+    persentil koreksi empiris historis, keseimbangan body candle, dan posisi EMA 9/21/50.
+
+    Prinsip utama:
+    - Pasar aktif & tren/Flag: prioritaskan harga terbaik (pullback dekat EMA 9 / nilai wajar),
+      bukan mengejar breakout yang sudah jauh dari EMA 9.
+    - Opsi breakout dibatasi khusus saat pasar SIDEWAYS, atau saat kotak istirahat (Flag) sangat sempit.
 
     signal_kind: "sar_flip" | "sar_prealert" | "flag_prealert" | "flag_breakout"
     """
@@ -501,19 +506,68 @@ def calculate_data_driven_entry(
     aligned_trend = (signal_direction == trend_dir)
     dir_upper = signal_direction.upper()
 
-    # 1. PRE-ALERT STRUKTUR ISTIRAHAT (Flag belum tembus)
+    # 1. PRE-ALERT STRUKTUR ISTIRAHAT (Bull/Bear Flag M5)
+    # Prioritaskan pullback dekat EMA 9; breakout hanya jika kotak sangat sempit (<= 1.0x ATR)
     if signal_kind == "flag_prealert" and active_flag is not None:
-        _, base_high, base_low, _ = active_flag
+        _, base_high, base_low, base_range = active_flag
         buf = max(0.15, 0.08 * atr)
+        tight_limit = max(3.50, 1.00 * atr)
+        band = max(0.60, min(1.50, 0.30 * atr))
+        safety_pad = max(0.20, 0.05 * atr)
+
         if signal_direction == "buy":
+            dist_ema9_to_bo = max(0.0, base_high - ema9)
+            is_tight_box = (base_range <= tight_limit) and (dist_ema9_to_bo <= tight_limit)
+            if is_tight_box:
+                return (
+                    f"Tunggu breakout BUY &gt; <b>{base_high + buf:.2f}</b> "
+                    f"(kotak sempit {base_range:.2f} poin, dekat EMA 9 {ema9:.2f} — batal jika jebol {base_low:.2f})"
+                )
+
+            floor_safe = max(base_low, psar) + safety_pad
+            if close_px >= ema9:
+                z_lo = max(ema9, floor_safe)
+                z_hi = min(close_px, z_lo + band)
+                if z_lo > z_hi:
+                    z_lo = max(floor_safe, close_px - band)
+                    z_hi = close_px
+                is_now = (close_px - ema9) <= (0.35 * atr)
+            else:
+                z_lo = max(close_px, floor_safe)
+                z_hi = min(ema9, base_high - safety_pad)
+                if z_lo > z_hi:
+                    z_lo, z_hi = min(z_lo, z_hi), max(z_lo, z_hi)
+                is_now = True
+
+            mode_label = "area sekarang / pullback dekat EMA 9" if is_now else "limit pullback dekat EMA 9"
+            return f"{_format_price_zone(z_lo, z_hi)} ({mode_label}, batal jika jebol {base_low:.2f})"
+
+        # signal_direction == "sell" (Bear Flag)
+        dist_ema9_to_bo = max(0.0, ema9 - base_low)
+        is_tight_box = (base_range <= tight_limit) and (dist_ema9_to_bo <= tight_limit)
+        if is_tight_box:
             return (
-                f"Tunggu breakout BUY &gt; <b>{base_high + buf:.2f}</b> "
-                f"(batal jika jebol {base_low:.2f})"
+                f"Tunggu breakout SELL &lt; <b>{base_low - buf:.2f}</b> "
+                f"(kotak sempit {base_range:.2f} poin, dekat EMA 9 {ema9:.2f} — batal jika tembus {base_high:.2f})"
             )
-        return (
-            f"Tunggu breakout SELL &lt; <b>{base_low - buf:.2f}</b> "
-            f"(batal jika tembus {base_high:.2f})"
-        )
+
+        ceil_safe = min(base_high, psar) - safety_pad
+        if close_px <= ema9:
+            z_hi = min(ema9, ceil_safe)
+            z_lo = max(close_px, z_hi - band)
+            if z_lo > z_hi:
+                z_lo = close_px
+                z_hi = min(ceil_safe, close_px + band)
+            is_now = (ema9 - close_px) <= (0.35 * atr)
+        else:
+            z_lo = max(ema9, base_low + safety_pad)
+            z_hi = min(close_px, ceil_safe)
+            if z_lo > z_hi:
+                z_lo, z_hi = min(z_lo, z_hi), max(z_lo, z_hi)
+            is_now = True
+
+        mode_label = "area sekarang / pullback dekat EMA 9" if is_now else "limit pullback dekat EMA 9"
+        return f"{_format_price_zone(z_lo, z_hi)} ({mode_label}, batal jika tembus {base_high:.2f})"
 
     # 2. BREAKOUT LANJUT (Bull/Bear Flag sudah tembus kotak)
     if signal_kind == "flag_breakout":
@@ -522,19 +576,36 @@ def calculate_data_driven_entry(
             _, base_high, base_low, _ = prev_flag
             retest_pad = max(0.25, 0.15 * atr)
             if signal_direction == "buy":
-                dist = close_px - base_high
-                if dist <= 0.45 * atr:
-                    return f"{_format_price_zone(base_high, close_px)} (area sekarang / retest atap kotak)"
+                dist_box = close_px - base_high
+                dist_ema9 = max(0.0, close_px - ema9)
+                if dist_box <= 0.40 * atr and dist_ema9 <= 0.85 * atr:
+                    lo = max(ema9, base_high) if base_high <= close_px else max(ema9, close_px - retest_pad)
+                    return f"{_format_price_zone(lo, close_px)} (area sekarang / retest dekat EMA 9)"
+                if dist_ema9 > 1.00 * atr and ema9 < base_high:
+                    anchor_lo = max(ema9, close_px - 1.15 * atr)
+                    return (
+                        f"{_format_price_zone(anchor_lo, base_high)} "
+                        f"(tunggu pullback ke EMA 9 / retest {base_high:.2f}, jangan kejar atas)"
+                    )
                 return (
                     f"{_format_price_zone(base_high, base_high + retest_pad)} "
-                    f"(tunggu retest batas breakout {base_high:.2f})"
+                    f"(tunggu retest batas breakout {base_high:.2f} / EMA 9)"
                 )
-            dist = base_low - close_px
-            if dist <= 0.45 * atr:
-                return f"{_format_price_zone(close_px, base_low)} (area sekarang / retest lantai kotak)"
+
+            dist_box = base_low - close_px
+            dist_ema9 = max(0.0, ema9 - close_px)
+            if dist_box <= 0.40 * atr and dist_ema9 <= 0.85 * atr:
+                hi = min(ema9, base_low) if base_low >= close_px else min(ema9, close_px + retest_pad)
+                return f"{_format_price_zone(close_px, hi)} (area sekarang / retest dekat EMA 9)"
+            if dist_ema9 > 1.00 * atr and ema9 > base_low:
+                anchor_hi = min(ema9, close_px + 1.15 * atr)
+                return (
+                    f"{_format_price_zone(base_low, anchor_hi)} "
+                    f"(tunggu pullback ke EMA 9 / retest {base_low:.2f}, jangan kejar bawah)"
+                )
             return (
                 f"{_format_price_zone(base_low - retest_pad, base_low)} "
-                f"(tunggu retest batas breakout {base_low:.2f})"
+                f"(tunggu retest batas breakout {base_low:.2f} / EMA 9)"
             )
 
     # 3. PRE-ALERT SAR M5 (SAR belum flip — wajib tunggu level pemicu)
@@ -543,35 +614,41 @@ def calculate_data_driven_entry(
             if signal_direction == "buy":
                 safe_lvl = max(next_sar, max(box_high, high_px) + max(0.50, 0.25 * atr))
                 return (
-                    f"Tunggu tembus &gt; <b>{safe_lvl:.2f}</b> "
+                    f"Tunggu breakout &gt; <b>{safe_lvl:.2f}</b> "
                     f"(keluar sideways &amp; konfirmasi flip SAR di {next_sar:.2f})"
                 )
             safe_lvl = min(next_sar, min(box_low, low_px) - max(0.50, 0.25 * atr))
             return (
-                f"Tunggu tembus &lt; <b>{safe_lvl:.2f}</b> "
+                f"Tunggu breakout &lt; <b>{safe_lvl:.2f}</b> "
                 f"(keluar sideways &amp; konfirmasi flip SAR di {next_sar:.2f})"
             )
 
         trend_note = "searah tren" if aligned_trend else "lawan tren — tunggu candle tutup solid"
         if signal_direction == "buy":
             dist = max(0.0, next_sar - close_px)
-            return f"Tunggu tembus &gt; <b>{next_sar:.2f}</b> (jarak {dist:.2f} poin, {trend_note})"
+            return (
+                f"Tunggu konfirmasi flip &gt; <b>{next_sar:.2f}</b> "
+                f"(jarak {dist:.2f} poin, {trend_note} — lalu incar pullback dekat EMA 9 jika melar)"
+            )
         dist = max(0.0, close_px - next_sar)
-        return f"Tunggu tembus &lt; <b>{next_sar:.2f}</b> (jarak {dist:.2f} poin, {trend_note})"
+        return (
+            f"Tunggu konfirmasi flip &lt; <b>{next_sar:.2f}</b> "
+            f"(jarak {dist:.2f} poin, {trend_note} — lalu incar pullback dekat EMA 9 jika melar)"
+        )
 
     # 4. SAR M5 RESMI BERUBAH (atau simulasi TEST_MODE)
-    # 4a. Jika pasar masih SIDEWAYS -> entri objektif hanya jika keluar kotak 10 candle
+    # 4a. Opsi breakout dibatasi khusus saat pasar SIDEWAYS (EMA 9-21 sedang datar/berimpit)
     if sideways:
         if signal_direction == "buy":
             bo_lvl = max(box_high + bo_margin, close_px + max(0.50, 0.20 * atr))
             return (
                 f"Tunggu breakout &gt; <b>{bo_lvl:.2f}</b> "
-                f"(keluar kotak 10 candle {box_low:.2f}–{box_high:.2f})"
+                f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
             )
         bo_lvl = min(box_low - bo_margin, close_px - max(0.50, 0.20 * atr))
         return (
             f"Tunggu breakout &lt; <b>{bo_lvl:.2f}</b> "
-            f"(keluar kotak 10 candle {box_low:.2f}–{box_high:.2f})"
+            f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
         )
 
     # 4b. Pasar AKTIF tetapi sinyal MELAWAN Arah Tren -> cek tembok EMA 21/50 di depan
@@ -597,7 +674,7 @@ def calculate_data_driven_entry(
                     f"(lewati hambatan {w_name}, sinyal lawan tren)"
                 )
 
-    # 4c. Hitung area nilai wajar (fair value) berbasis data OHLC & persentil koreksi historis
+    # 4c. Pasar AKTIF -> prioritaskan area nilai wajar / pullback dekat EMA 9 berbasis data OHLC & ATR
     bar_range = max(0.01, high_px - low_px)
     mid_body = (open_px + close_px) / 2.0
     q_target = 0.40 if aligned_trend else 0.55
@@ -620,7 +697,7 @@ def calculate_data_driven_entry(
         )
         if near_fair_value:
             lo = max(min_allowed, close_px - max(0.35, 0.20 * atr))
-            return f"{_format_price_zone(lo, close_px)} (area sekarang / koreksi tipis, {dir_upper} searah tren)"
+            return f"{_format_price_zone(lo, close_px)} (area sekarang / koreksi tipis dekat EMA 9, {dir_upper} searah tren)"
 
         candidates = [close_px - emp_retrace]
         if mid_body < close_px:
@@ -632,7 +709,7 @@ def calculate_data_driven_entry(
 
         z_lo = max(min_allowed, anchor - half_band)
         z_hi = min(close_px, anchor + half_band)
-        note = "limit pullback searah tren" if aligned_trend else "limit pullback konservatif — lawan tren"
+        note = "limit pullback dekat EMA 9, searah tren" if aligned_trend else "limit pullback konservatif — lawan tren"
         return f"{_format_price_zone(z_lo, z_hi)} ({note})"
 
     # signal_direction == "sell"
@@ -651,7 +728,7 @@ def calculate_data_driven_entry(
     )
     if near_fair_value:
         hi = min(max_allowed, close_px + max(0.35, 0.20 * atr))
-        return f"{_format_price_zone(close_px, hi)} (area sekarang / koreksi tipis, {dir_upper} searah tren)"
+        return f"{_format_price_zone(close_px, hi)} (area sekarang / koreksi tipis dekat EMA 9, {dir_upper} searah tren)"
 
     candidates = [close_px + emp_retrace]
     if mid_body > close_px:
@@ -663,7 +740,7 @@ def calculate_data_driven_entry(
 
     z_lo = max(close_px, anchor - half_band)
     z_hi = min(max_allowed, anchor + half_band)
-    note = "limit pullback searah tren" if aligned_trend else "limit pullback konservatif — lawan tren"
+    note = "limit pullback dekat EMA 9, searah tren" if aligned_trend else "limit pullback konservatif — lawan tren"
     return f"{_format_price_zone(z_lo, z_hi)} ({note})"
 
 
@@ -1647,10 +1724,12 @@ def main():
 
     if TEST_MODE:
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
+        sample_kind = "flag_prealert" if (active_flag is not None and not sideways) else "sar_flip"
+        sample_dir = active_flag[0] if sample_kind == "flag_prealert" else curr_dir
         sample_entry = calculate_data_driven_entry(
             df=df,
-            signal_direction=curr_dir,
-            signal_kind="sar_flip",
+            signal_direction=sample_dir,
+            signal_kind=sample_kind,
             next_sar=next_sar,
             sw_info=sw_info,
             trend_dir=trend_dir,
