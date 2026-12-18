@@ -21,6 +21,8 @@ SYMBOL = "XAU/USD"
 INTERVAL = "5min"
 TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
 
+SIDEWAYS_WINDOW = 10  # Batas seragam 10 candle M5 (50 menit) untuk filter sideways & kotak breakout
+
 
 # ==================== PENGAMBILAN DATA ====================
 
@@ -342,10 +344,10 @@ def add_indicators(df: pd.DataFrame):
     return df, next_sar
 
 
-# ==================== FILTER ANTI-SIDEWAYS M5 ====================
+# ==================== FILTER ANTI-SIDEWAYS M5 (10 CANDLE / 50 MENIT) ====================
 
 def is_sideways_m5(df: pd.DataFrame):
-    """Deteksi pasar M5 sideways/choppy secara presisi agar sinyal SAR palsu langsung ditandai."""
+    """Deteksi pasar M5 sideways/choppy pada jendela 10 candle (50 menit)."""
     if len(df) < 35:
         return False, ""
 
@@ -355,18 +357,18 @@ def is_sideways_m5(df: pd.DataFrame):
     if atr <= 0:
         return False, ""
 
-    recent10 = df.iloc[-10:]
-    recent12 = df.iloc[-12:]
-    prev_10 = df.iloc[-11]
+    win = SIDEWAYS_WINDOW
+    recent10 = df.iloc[-win:]
+    prev_10 = df.iloc[-(win + 1)]
     prev_5 = df.iloc[-6]
 
-    # 1. Cek SAR bolak-balik (whipsaw) pada 12 candle SEBELUM candle terakhir
-    prior_sar = df["psar_bull"].iloc[-13:-1].tolist()
+    # 1. Cek SAR bolak-balik (whipsaw) pada 10 candle SEBELUM candle terakhir (50 menit)
+    prior_sar = df["psar_bull"].iloc[-(win + 1):-1].tolist()
     prior_sar_flips = sum(
         1 for i in range(1, len(prior_sar)) if prior_sar[i] != prior_sar[i - 1]
     )
     if prior_sar_flips >= 3 or (prior_sar_flips >= 2 and adx < 20.0):
-        return True, f"SAR bolak-balik ({prior_sar_flips}x flip dalam 1 jam terakhir)"
+        return True, f"SAR bolak-balik ({prior_sar_flips}x flip dalam 50 menit terakhir)"
 
     # 2. Cek harga mengocok EMA 21 + kemiringan EMA 21 datar + pita 3 EMA menyatu
     sides = [1 if c >= e else -1 for c, e in zip(recent10["close"], recent10["ema21"])]
@@ -402,10 +404,10 @@ def is_sideways_m5(df: pd.DataFrame):
     if flat_ema21 and tight_ribbon and (side_flips >= 2 or ema21_touches >= 5):
         return True, f"3 EMA menyatu & datar (lebar pita {ema_ribbon:.2f} poin)"
 
-    # 3. Cek rentang gerak sempit (pasar mati) & ADX lemah
-    box_range = float(recent12["high"].max() - recent12["low"].min())
-    if box_range < max(4.5, 2.2 * atr):
-        return True, f"Rentang harga 1 jam terlalu sempit ({box_range:.2f} poin)"
+    # 3. Cek rentang gerak sempit (pasar mati) pada 10 candle (50 menit) & ADX lemah
+    box_range = float(recent10["high"].max() - recent10["low"].min())
+    if box_range < max(4.5, 2.0 * atr):
+        return True, f"Rentang harga 50 menit terlalu sempit ({box_range:.2f} poin)"
 
     if adx < 18.0 and flat_ema21 and tight_ema:
         return True, f"Tren lemah/datar (ADX {adx:.1f}, jarak EMA 9-21 {ema9_21_gap:.2f} poin)"
@@ -413,31 +415,217 @@ def is_sideways_m5(df: pd.DataFrame):
     return False, ""
 
 
-def _is_clean_breakout_from_sideways(df: pd.DataFrame) -> tuple[bool, str]:
-    """Cek apakah candle terakhir melakukan breakout solid keluar dari range 12 candle sebelumnya."""
-    if len(df) < 15:
-        return False, ""
+def _is_clean_breakout_from_sideways(df: pd.DataFrame):
+    """
+    Cek apakah candle terakhir melakukan breakout solid keluar dari kotak 10 candle sebelumnya (50 menit).
+    Return: (is_bo, reason, direction, broken_level, box_low, box_high)
+    """
+    win = SIDEWAYS_WINDOW
+    if len(df) < (win + 3):
+        return False, "", "", 0.0, 0.0, 0.0
 
     curr = df.iloc[-1]
-    prev_box = df.iloc[-13:-1]
+    prev_box = df.iloc[-(win + 1):-1]
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
+
+    box_high = float(prev_box["high"].max())
+    box_low = float(prev_box["low"].min())
 
     candle_range = float(curr["high"] - curr["low"])
     body = abs(float(curr["close"] - curr["open"]))
     body_ratio = (body / candle_range) if candle_range > 0 else 0.0
     if body_ratio < 0.55:
-        return False, ""
+        return False, "", "", 0.0, box_low, box_high
 
-    box_high = float(prev_box["high"].max())
-    box_low = float(prev_box["low"].min())
     margin = max(0.80, 0.30 * atr)
 
     if curr["close"] > curr["open"] and float(curr["close"]) >= (box_high + margin):
-        return True, f"Breakout NAIK tembus high sideways ({box_high:.2f})"
+        return (
+            True,
+            f"Breakout NAIK tembus high sideways 10 candle ({box_high:.2f})",
+            "buy",
+            box_high,
+            box_low,
+            box_high,
+        )
     if curr["close"] < curr["open"] and float(curr["close"]) <= (box_low - margin):
-        return True, f"Breakout TURUN tembus low sideways ({box_low:.2f})"
+        return (
+            True,
+            f"Breakout TURUN tembus low sideways 10 candle ({box_low:.2f})",
+            "sell",
+            box_low,
+            box_low,
+            box_high,
+        )
 
-    return False, ""
+    return False, "", "", 0.0, box_low, box_high
+
+
+def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
+    """
+    Evaluasi status sideways saat ini & transisi terhadap candle sebelumnya secara deterministik
+    (dilengkapi pengaman anti-kedip pasca breakout & keluar alami 2 candle).
+    """
+    win = SIDEWAYS_WINDOW
+    n = len(df)
+    if n < 36:
+        box = df.iloc[-min(win, n):]
+        return {
+            "curr_sideways": False,
+            "prev_sideways": False,
+            "sw_reason": "",
+            "prev_sw_reason": "",
+            "breakout_note": "",
+            "breakout_dir": "",
+            "event": "",  # "started" | "ended_breakout" | "ended_natural" | ""
+            "box_low": float(box["low"].min()) if len(box) else 0.0,
+            "box_high": float(box["high"].max()) if len(box) else 0.0,
+        }
+
+    start_i = max(35, n - 30)
+    in_sideways = False
+    last_sw_reason = ""
+    clear_streak = 0
+
+    # Pengaman pasca-breakout agar sisa candle lama tidak langsung membalikkan status ke SIDEWAYS
+    bo_dir = ""
+    bo_level = 0.0
+    bo_bars_ago = 0
+
+    prev_state = None
+    curr_state = None
+
+    for i in range(start_i, n):
+        sub_df = df.iloc[: i + 1]
+        curr_bar = sub_df.iloc[-1]
+        raw_sw, raw_reason = is_sideways_m5(sub_df)
+        is_bo, bo_reason, curr_bo_dir, curr_bo_level, prev_box_low, prev_box_high = (
+            _is_clean_breakout_from_sideways(sub_df)
+        )
+
+        # Update status breakout carry-over (maksimal 5 candle / 25 menit selama harga bertahan di luar kotak)
+        if bo_dir:
+            bo_bars_ago += 1
+            still_outside = (
+                (bo_dir == "buy" and float(curr_bar["close"]) > bo_level and bool(curr_bar["psar_bull"]))
+                or (bo_dir == "sell" and float(curr_bar["close"]) < bo_level and (not bool(curr_bar["psar_bull"])))
+            )
+            if (not still_outside) or (bo_bars_ago > 5):
+                bo_dir = ""
+                bo_level = 0.0
+                bo_bars_ago = 0
+
+        breakout_note = ""
+        breakout_dir = ""
+
+        if is_bo and (in_sideways or raw_sw):
+            # Keluar instan dari sideways melalui candle breakout solid
+            in_sideways = False
+            clear_streak = 0
+            breakout_note = bo_reason
+            breakout_dir = curr_bo_dir
+            bo_dir = curr_bo_dir
+            bo_level = curr_bo_level
+            bo_bars_ago = 0
+        elif bo_dir:
+            # Harga masih bertahan di luar kotak pasca breakout -> jangan kembali ke sideways dulu
+            in_sideways = False
+            clear_streak = 0
+        else:
+            if not in_sideways:
+                if raw_sw:
+                    in_sideways = True
+                    last_sw_reason = raw_reason
+                    clear_streak = 0
+            else:
+                if raw_sw:
+                    last_sw_reason = raw_reason
+                    clear_streak = 0
+                else:
+                    # Keluar alami tanpa candle breakout butuh 2 candle berturut-turut bersih (anti-kedip)
+                    clear_streak += 1
+                    if clear_streak >= 2:
+                        in_sideways = False
+                        clear_streak = 0
+
+        recent_box = sub_df.iloc[-win:]
+        box_low = prev_box_low if breakout_note else float(recent_box["low"].min())
+        box_high = prev_box_high if breakout_note else float(recent_box["high"].max())
+
+        state = {
+            "sideways": in_sideways,
+            "sw_reason": last_sw_reason if in_sideways else "",
+            "last_sw_reason": last_sw_reason,
+            "breakout_note": breakout_note,
+            "breakout_dir": breakout_dir,
+            "box_low": box_low,
+            "box_high": box_high,
+        }
+        prev_state = curr_state
+        curr_state = state
+
+    prev_sw = prev_state["sideways"] if prev_state is not None else curr_state["sideways"]
+    curr_sw = curr_state["sideways"]
+    prev_reason = prev_state["sw_reason"] if prev_state is not None else ""
+
+    event = ""
+    if (not prev_sw) and curr_sw:
+        event = "started"
+    elif prev_sw and (not curr_sw):
+        event = "ended_breakout" if curr_state["breakout_note"] else "ended_natural"
+
+    return {
+        "curr_sideways": curr_sw,
+        "prev_sideways": prev_sw,
+        "sw_reason": curr_state["sw_reason"],
+        "prev_sw_reason": prev_reason,
+        "breakout_note": curr_state["breakout_note"],
+        "breakout_dir": curr_state["breakout_dir"],
+        "event": event,
+        "box_low": curr_state["box_low"],
+        "box_high": curr_state["box_high"],
+    }
+
+
+def build_sideways_event_signal(sw_info: dict):
+    """Buat notifikasi khusus saat sideways baru terbentuk atau resmi selesai/tertutup."""
+    event = sw_info["event"]
+    if not event:
+        return None
+
+    box_low = sw_info["box_low"]
+    box_high = sw_info["box_high"]
+    box_width = max(0.0, box_high - box_low)
+
+    if event == "started":
+        title = "⚠️ <b>SIDEWAYS M5 AWAL TERBENTUK</b>"
+        detail = (
+            f"Pasar M5 mulai masuk fase sideways ({sw_info['sw_reason']}).\n"
+            f"Area Kotak (10 candle): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+            f"Aksi: Tahan entri dulu & pantau breakout solid keluar dari area kotak."
+        )
+        return title, detail
+
+    if event == "ended_breakout":
+        dir_label = "NAIK" if sw_info["breakout_dir"] == "buy" else "TURUN"
+        icon = "🟢" if sw_info["breakout_dir"] == "buy" else "🔴"
+        title = f"{icon} <b>SIDEWAYS M5 TERTUTUP — BREAKOUT {dir_label}</b>"
+        detail = (
+            f"Fase sideways resmi selesai! {sw_info['breakout_note']}.\n"
+            f"Kotak 10 candle yang dijebol: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+            f"Aksi: Pasar kembali aktif — fokus pantau konfirmasi SAR searah breakout."
+        )
+        return title, detail
+
+    # event == "ended_natural"
+    prev_reason_text = f" (sebelumnya: {sw_info['prev_sw_reason']})" if sw_info["prev_sw_reason"] else ""
+    title = "✅ <b>SIDEWAYS M5 TERTUTUP — PASAR KEMBALI AKTIF</b>"
+    detail = (
+        f"Fase sideways sudah berakhir secara bertahap{prev_reason_text}.\n"
+        f"Area 10 candle terakhir: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+        f"Aksi: Kondisi kocokan sudah mereda — bot kembali memantau sinyal SAR & Struktur Istirahat secara normal."
+    )
+    return title, detail
 
 
 # ==================== DETEKSI STRUKTUR ISTIRAHAT (BULL/BEAR FLAG M5) ====================
@@ -787,7 +975,6 @@ def _get_target_ema_text(curr, direction: str, est_pb: float) -> str:
     ema50 = float(curr["ema50"])
 
     if direction == "buy":
-        # Koreksi BUY turun ke bawah -> cari EMA di bawah harga Close
         below = [
             (name, val)
             for name, val in [("EMA 9", ema9), ("EMA 21", ema21), ("EMA 50", ema50)]
@@ -802,7 +989,6 @@ def _get_target_ema_text(curr, direction: str, est_pb: float) -> str:
             return f"{first_name} ({first_val:.2f}) / {sec_name} ({sec_val:.2f})"
         return f"{first_name} ({first_val:.2f})"
 
-    # Koreksi SELL naik ke atas -> cari EMA di atas harga Close
     above = [
         (name, val)
         for name, val in [("EMA 9", ema9), ("EMA 21", ema21), ("EMA 50", ema50)]
@@ -840,7 +1026,6 @@ def assess_dot2_sar_potential(df: pd.DataFrame, direction: str, sideways: bool =
     ema_gap_ok = (not sideways) and (ema9_21_gap >= max(0.60, 0.25 * atr))
     dir_word = "NAIK" if direction == "buy" else "TURUN"
 
-    # Hitung jumlah candle searah berturut-turut (termasuk candle Titik ke-1) untuk cek kelelahan
     consec_same = 0
     for idx in range(len(df) - 1, max(-1, len(df) - 9), -1):
         bar = df.iloc[idx]
@@ -1049,17 +1234,17 @@ def main():
     df, next_sar = add_indicators(df_raw)
     curr = df.iloc[-1]
 
-    sideways, sw_reason = is_sideways_m5(df)
-    breakout_note = ""
-    if sideways:
-        is_bo, bo_reason = _is_clean_breakout_from_sideways(df)
-        if is_bo:
-            sideways = False
-            breakout_note = bo_reason
+    sw_info = evaluate_sideways_lifecycle(df)
+    sideways = sw_info["curr_sideways"]
+    sw_reason = sw_info["sw_reason"]
+    breakout_note = sw_info["breakout_note"]
 
     active_flag = _check_flag_setup(df)
 
-    # Urutan prioritas: Struktur Istirahat (Bull/Bear Flag) -> SAR Titik ke-1 / Pre-Alert SAR
+    # 1. Notifikasi khusus perubahan status Sideways (awal terbentuk / resmi tertutup)
+    sw_event_signal = build_sideways_event_signal(sw_info)
+
+    # 2. Urutan prioritas sinyal entri: Struktur Istirahat (Bull/Bear Flag) -> SAR Titik ke-1 / Pre-Alert SAR
     signal = None
     if not sideways:
         signal = detect_rest_structure_m5(df)
@@ -1092,6 +1277,27 @@ def main():
     else:
         atr_label = "<b>(Rapat)</b>"
 
+    sent_any = False
+
+    # Kirim notifikasi tersendiri saat Sideways baru terbentuk atau baru tertutup
+    if sw_event_signal:
+        sw_title, sw_detail = sw_event_signal
+        sw_msg = (
+            f"{sw_title}\n"
+            f"{sw_detail}\n\n"
+            f"Pair: <b>{SYMBOL} (M5)</b>\n"
+            f"Close M5: <b>{curr['close']:.2f}</b>\n"
+            f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
+            f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
+            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
+            f"Status Sideways: {sw_text}\n"
+            f"Candle: {candle_range}"
+        )
+        send_telegram(sw_msg)
+        print(f"Notifikasi Sideways terkirim: {sw_title} | Event={sw_info['event']}")
+        sent_any = True
+
+    # Kirim sinyal SAR / Struktur Istirahat jika ada (tetap dikirim meski bersamaan dengan transisi sideways)
     if signal:
         title, detail, direction = signal
         is_sar_signal = "SAR M5" in title
@@ -1116,15 +1322,21 @@ def main():
         )
         send_telegram(msg)
         print(f"Sinyal M5 terkirim: {title} | Sideways={sideways}")
+        sent_any = True
+
+    if sent_any:
         return
 
     if TEST_MODE:
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
         sample_dot2 = assess_dot2_sar_potential(df, curr_dir, sideways=sideways)
+        box_low = sw_info["box_low"]
+        box_high = sw_info["box_high"]
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Struktur Istirahat)</b>\n"
-            f"Tidak ada sinyal SAR maupun Struktur Istirahat pada candle M5 terbaru.\n\n"
+            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Struktur Istirahat + Notif Sideways)</b>\n"
+            f"Tidak ada sinyal SAR, Struktur Istirahat, maupun perubahan status Sideways pada candle M5 terbaru.\n\n"
             f"Simulasi Potensi Titik ke-2 ({curr_dir.upper()}): {sample_dot2}\n"
+            f"Kotak 10 Candle: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
