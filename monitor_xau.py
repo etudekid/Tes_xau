@@ -294,7 +294,7 @@ def calculate_psar(df: pd.DataFrame, start: float = 0.02, inc: float = 0.02, max
 
 
 def calculate_atr_adx(df: pd.DataFrame, period: int = 14):
-    """Hitung ATR(14) dan ADX(14) metode Wilder."""
+    """Hitung ATR(14), ADX(14), +DI(14), dan -DI(14) metode Wilder."""
     highs = df["high"].tolist()
     lows = df["low"].tolist()
     closes = df["close"].tolist()
@@ -325,13 +325,13 @@ def calculate_atr_adx(df: pd.DataFrame, period: int = 14):
     smooth_mdm = mdm_s.ewm(alpha=alpha, adjust=False).mean()
 
     safe_atr = atr.replace(0, float("nan"))
-    plus_di = 100.0 * (smooth_pdm / safe_atr)
-    minus_di = 100.0 * (smooth_mdm / safe_atr)
+    plus_di = (100.0 * (smooth_pdm / safe_atr)).fillna(0.0)
+    minus_di = (100.0 * (smooth_mdm / safe_atr)).fillna(0.0)
     di_sum = (plus_di + minus_di).replace(0, float("nan"))
     dx = 100.0 * (plus_di - minus_di).abs() / di_sum
     adx = dx.ewm(alpha=alpha, adjust=False).mean().fillna(0.0)
 
-    return atr, adx
+    return atr, adx, plus_di, minus_di
 
 
 def add_indicators(df: pd.DataFrame):
@@ -339,9 +339,332 @@ def add_indicators(df: pd.DataFrame):
     df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
     df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
     df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["atr"], df["adx"] = calculate_atr_adx(df, period=14)
+    df["ema100"] = df["close"].ewm(span=100, adjust=False).mean()
+    df["atr"], df["adx"], df["plus_di"], df["minus_di"] = calculate_atr_adx(df, period=14)
     df["psar"], df["psar_bull"], next_sar = calculate_psar(df, start=0.02, inc=0.02, max_af=0.20)
     return df, next_sar
+
+
+# ==================== ANALISIS TREN & TITIK ENTRI OBJEKTIF (BERBASIS DATA) ====================
+
+def determine_market_trend(df: pd.DataFrame) -> tuple[str, str]:
+    """
+    Tentukan arah tren objektif (BUY / SELL) secara independen dari data pasar:
+    susunan EMA 9/21/50/100, kemiringan EMA 21 & 50, dominasi +DI/-DI, dan struktur swing 12 candle.
+    Return: (trend_dir: "buy"|"sell", trend_display: str)
+    """
+    curr = df.iloc[-1]
+    n = len(df)
+
+    close_px = float(curr["close"])
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+    ema100 = float(curr["ema100"]) if "ema100" in df.columns else ema50
+    adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
+    plus_di = float(curr["plus_di"]) if ("plus_di" in df.columns and not pd.isna(curr["plus_di"])) else 0.0
+    minus_di = float(curr["minus_di"]) if ("minus_di" in df.columns and not pd.isna(curr["minus_di"])) else 0.0
+
+    score = 0.0
+
+    # 1. Susunan & posisi harga terhadap EMA (maks +-3.0)
+    score += 1.0 if ema9 >= ema21 else -1.0
+    score += 1.0 if ema21 >= ema50 else -1.0
+    score += 0.5 if close_px >= ema50 else -0.5
+    score += 0.5 if ema50 >= ema100 else -0.5
+
+    # 2. Kemiringan EMA 21 (30 menit) & EMA 50 (1 jam) (maks +-1.5)
+    if n >= 7:
+        ema21_prev = float(df["ema21"].iloc[-7])
+        score += 0.75 if ema21 >= ema21_prev else -0.75
+    if n >= 13:
+        ema50_prev = float(df["ema50"].iloc[-13])
+        score += 0.75 if ema50 >= ema50_prev else -0.75
+
+    # 3. Dominasi directional index +DI vs -DI (maks +-1.5)
+    di_diff = plus_di - minus_di
+    if abs(di_diff) >= 3.0:
+        score += 1.5 if di_diff > 0 else -1.5
+    elif di_diff != 0:
+        score += 0.75 if di_diff > 0 else -0.75
+
+    # 4. Struktur swing 12 candle terakhir: HH/HL vs LH/LL (maks +-1.0)
+    if n >= 12:
+        recent6 = df.iloc[-6:]
+        prev6 = df.iloc[-12:-6]
+        hh = float(recent6["high"].max()) > float(prev6["high"].max())
+        hl = float(recent6["low"].min()) > float(prev6["low"].min())
+        lh = float(recent6["high"].max()) < float(prev6["high"].max())
+        ll = float(recent6["low"].min()) < float(prev6["low"].min())
+        if hh and hl:
+            score += 1.0
+        elif lh and ll:
+            score -= 1.0
+        else:
+            mid12 = (float(df["high"].iloc[-12:].max()) + float(df["low"].iloc[-12:].min())) / 2.0
+            score += 0.5 if close_px >= mid12 else -0.5
+
+    trend_dir = "buy" if score >= 0 else "sell"
+    dir_text = "BUY" if trend_dir == "buy" else "SELL"
+
+    abs_score = abs(score)
+    if abs_score >= 5.0 and adx >= 20.0:
+        strength = "Kuat"
+    elif abs_score >= 2.5:
+        strength = "Moderat"
+    else:
+        strength = "Lemah"
+
+    return trend_dir, f"<b>{dir_text}</b> ({strength})"
+
+
+def _empirical_retrace_quantile(df: pd.DataFrame, quantile: float = 0.40) -> float:
+    """
+    Hitung persentil empiris koreksi (dalam satuan ATR) dari seluruh riwayat candle M5 yang tersedia
+    pada pergerakan searah / transisi SAR (murni dari data OHLC historis).
+    """
+    if len(df) < 30:
+        return 0.25
+
+    bulls = df["psar_bull"].tolist()
+    opens = df["open"].tolist()
+    highs = df["high"].tolist()
+    lows = df["low"].tolist()
+    closes = df["close"].tolist()
+    atrs = df["atr"].tolist()
+
+    ratios = []
+    for i in range(15, len(df) - 1):
+        bar_atr = atrs[i]
+        if pd.isna(bar_atr) or bar_atr <= 0:
+            continue
+        # Ambil sampel saat terjadi flip SAR atau candle dorongan kuat searah SAR
+        is_flip = bulls[i] != bulls[i - 1]
+        body = abs(closes[i] - opens[i])
+        is_impulse = (body >= 0.60 * bar_atr) and (
+            (bulls[i] and closes[i] > opens[i]) or ((not bulls[i]) and closes[i] < opens[i])
+        )
+        if not (is_flip or is_impulse):
+            continue
+
+        if bulls[i]:
+            retrace = max(0.0, opens[i + 1] - lows[i + 1])
+        else:
+            retrace = max(0.0, highs[i + 1] - opens[i + 1])
+        ratios.append(retrace / bar_atr)
+
+    if len(ratios) < 5:
+        return 0.25
+
+    q_val = float(pd.Series(ratios).quantile(quantile))
+    return max(0.12, min(0.65, q_val))
+
+
+def _format_price_zone(low_px: float, high_px: float) -> str:
+    lo = min(low_px, high_px)
+    hi = max(low_px, high_px)
+    if (hi - lo) < 0.15:
+        return f"<b>{(lo + hi) / 2.0:.2f}</b>"
+    return f"<b>{lo:.2f} – {hi:.2f}</b>"
+
+
+def calculate_data_driven_entry(
+    df: pd.DataFrame,
+    signal_direction: str,
+    signal_kind: str,
+    next_sar: float,
+    sw_info: dict,
+    trend_dir: str,
+    active_flag=None,
+) -> str:
+    """
+    Tentukan titik / zona entri secara objektif dari data OHLC, struktur kotak, volatilitas ATR,
+    persentil koreksi empiris historis, keseimbangan body candle, dan hambatan EMA di depan.
+
+    signal_kind: "sar_flip" | "sar_prealert" | "flag_prealert" | "flag_breakout"
+    """
+    curr = df.iloc[-1]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
+    close_px = float(curr["close"])
+    open_px = float(curr["open"])
+    high_px = float(curr["high"])
+    low_px = float(curr["low"])
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+    psar = float(curr["psar"])
+
+    sideways = bool(sw_info["curr_sideways"])
+    box_low = float(sw_info["box_low"])
+    box_high = float(sw_info["box_high"])
+    bo_margin = max(0.80, 0.30 * atr)
+    aligned_trend = (signal_direction == trend_dir)
+    dir_upper = signal_direction.upper()
+
+    # 1. PRE-ALERT STRUKTUR ISTIRAHAT (Flag belum tembus)
+    if signal_kind == "flag_prealert" and active_flag is not None:
+        _, base_high, base_low, _ = active_flag
+        buf = max(0.15, 0.08 * atr)
+        if signal_direction == "buy":
+            return (
+                f"Tunggu breakout BUY &gt; <b>{base_high + buf:.2f}</b> "
+                f"(batal jika jebol {base_low:.2f})"
+            )
+        return (
+            f"Tunggu breakout SELL &lt; <b>{base_low - buf:.2f}</b> "
+            f"(batal jika tembus {base_high:.2f})"
+        )
+
+    # 2. BREAKOUT LANJUT (Bull/Bear Flag sudah tembus kotak)
+    if signal_kind == "flag_breakout":
+        prev_flag = _check_flag_setup(df.iloc[:-1])
+        if prev_flag is not None:
+            _, base_high, base_low, _ = prev_flag
+            retest_pad = max(0.25, 0.15 * atr)
+            if signal_direction == "buy":
+                dist = close_px - base_high
+                if dist <= 0.45 * atr:
+                    return f"{_format_price_zone(base_high, close_px)} (area sekarang / retest atap kotak)"
+                return (
+                    f"{_format_price_zone(base_high, base_high + retest_pad)} "
+                    f"(tunggu retest batas breakout {base_high:.2f})"
+                )
+            dist = base_low - close_px
+            if dist <= 0.45 * atr:
+                return f"{_format_price_zone(close_px, base_low)} (area sekarang / retest lantai kotak)"
+            return (
+                f"{_format_price_zone(base_low - retest_pad, base_low)} "
+                f"(tunggu retest batas breakout {base_low:.2f})"
+            )
+
+    # 3. PRE-ALERT SAR M5 (SAR belum flip — wajib tunggu level pemicu)
+    if signal_kind == "sar_prealert":
+        if sideways:
+            if signal_direction == "buy":
+                safe_lvl = max(next_sar, max(box_high, high_px) + max(0.50, 0.25 * atr))
+                return (
+                    f"Tunggu tembus &gt; <b>{safe_lvl:.2f}</b> "
+                    f"(keluar sideways &amp; konfirmasi flip SAR di {next_sar:.2f})"
+                )
+            safe_lvl = min(next_sar, min(box_low, low_px) - max(0.50, 0.25 * atr))
+            return (
+                f"Tunggu tembus &lt; <b>{safe_lvl:.2f}</b> "
+                f"(keluar sideways &amp; konfirmasi flip SAR di {next_sar:.2f})"
+            )
+
+        trend_note = "searah tren" if aligned_trend else "lawan tren — tunggu candle tutup solid"
+        if signal_direction == "buy":
+            dist = max(0.0, next_sar - close_px)
+            return f"Tunggu tembus &gt; <b>{next_sar:.2f}</b> (jarak {dist:.2f} poin, {trend_note})"
+        dist = max(0.0, close_px - next_sar)
+        return f"Tunggu tembus &lt; <b>{next_sar:.2f}</b> (jarak {dist:.2f} poin, {trend_note})"
+
+    # 4. SAR M5 RESMI BERUBAH (atau simulasi TEST_MODE)
+    # 4a. Jika pasar masih SIDEWAYS -> entri objektif hanya jika keluar kotak 10 candle
+    if sideways:
+        if signal_direction == "buy":
+            bo_lvl = max(box_high + bo_margin, close_px + max(0.50, 0.20 * atr))
+            return (
+                f"Tunggu breakout &gt; <b>{bo_lvl:.2f}</b> "
+                f"(keluar kotak 10 candle {box_low:.2f}–{box_high:.2f})"
+            )
+        bo_lvl = min(box_low - bo_margin, close_px - max(0.50, 0.20 * atr))
+        return (
+            f"Tunggu breakout &lt; <b>{bo_lvl:.2f}</b> "
+            f"(keluar kotak 10 candle {box_low:.2f}–{box_high:.2f})"
+        )
+
+    # 4b. Pasar AKTIF tetapi sinyal MELAWAN Arah Tren -> cek tembok EMA 21/50 di depan
+    wall_buf = max(0.30, 0.12 * atr)
+    min_room = max(2.50, 0.90 * atr)
+    if not aligned_trend:
+        if signal_direction == "buy":
+            walls = [(n, v) for n, v in [("EMA 21", ema21), ("EMA 50", ema50)] if v > close_px]
+            walls.sort(key=lambda x: x[1])
+            if walls and (walls[0][1] - close_px) < min_room:
+                w_name, w_val = walls[0]
+                return (
+                    f"Tunggu tembus &gt; <b>{w_val + wall_buf:.2f}</b> "
+                    f"(lewati hambatan {w_name}, sinyal lawan tren)"
+                )
+        else:
+            walls = [(n, v) for n, v in [("EMA 21", ema21), ("EMA 50", ema50)] if v < close_px]
+            walls.sort(key=lambda x: x[1], reverse=True)
+            if walls and (close_px - walls[0][1]) < min_room:
+                w_name, w_val = walls[0]
+                return (
+                    f"Tunggu tembus &lt; <b>{w_val - wall_buf:.2f}</b> "
+                    f"(lewati hambatan {w_name}, sinyal lawan tren)"
+                )
+
+    # 4c. Hitung area nilai wajar (fair value) berbasis data OHLC & persentil koreksi historis
+    bar_range = max(0.01, high_px - low_px)
+    mid_body = (open_px + close_px) / 2.0
+    q_target = 0.40 if aligned_trend else 0.55
+    emp_retrace = _empirical_retrace_quantile(df, quantile=q_target) * atr
+    half_band = max(0.20, min(0.55, 0.12 * atr))
+
+    if signal_direction == "buy":
+        lead_wick_ratio = (high_px - max(open_px, close_px)) / bar_range
+        dist_ema9 = max(0.0, close_px - ema9)
+        sar_floor = psar + max(0.25, 0.15 * atr)
+        min_allowed = max(sar_floor, close_px - 1.15 * atr)
+        if min_allowed > close_px:
+            min_allowed = close_px - max(0.30, 0.15 * atr)
+
+        near_fair_value = (
+            aligned_trend
+            and (dist_ema9 <= 0.30 * atr)
+            and (bar_range <= 1.25 * atr)
+            and (lead_wick_ratio <= 0.30)
+        )
+        if near_fair_value:
+            lo = max(min_allowed, close_px - max(0.35, 0.20 * atr))
+            return f"{_format_price_zone(lo, close_px)} (area sekarang / koreksi tipis, {dir_upper} searah tren)"
+
+        candidates = [close_px - emp_retrace]
+        if mid_body < close_px:
+            candidates.append(mid_body)
+        if ema9 <= close_px:
+            candidates.append(ema9)
+        anchor = float(pd.Series(candidates).median())
+        anchor = max(min_allowed, min(close_px - max(0.20, 0.10 * atr), anchor))
+
+        z_lo = max(min_allowed, anchor - half_band)
+        z_hi = min(close_px, anchor + half_band)
+        note = "limit pullback searah tren" if aligned_trend else "limit pullback konservatif — lawan tren"
+        return f"{_format_price_zone(z_lo, z_hi)} ({note})"
+
+    # signal_direction == "sell"
+    lead_wick_ratio = (min(open_px, close_px) - low_px) / bar_range
+    dist_ema9 = max(0.0, ema9 - close_px)
+    sar_ceil = psar - max(0.25, 0.15 * atr)
+    max_allowed = min(sar_ceil, close_px + 1.15 * atr)
+    if max_allowed < close_px:
+        max_allowed = close_px + max(0.30, 0.15 * atr)
+
+    near_fair_value = (
+        aligned_trend
+        and (dist_ema9 <= 0.30 * atr)
+        and (bar_range <= 1.25 * atr)
+        and (lead_wick_ratio <= 0.30)
+    )
+    if near_fair_value:
+        hi = min(max_allowed, close_px + max(0.35, 0.20 * atr))
+        return f"{_format_price_zone(close_px, hi)} (area sekarang / koreksi tipis, {dir_upper} searah tren)"
+
+    candidates = [close_px + emp_retrace]
+    if mid_body > close_px:
+        candidates.append(mid_body)
+    if ema9 >= close_px:
+        candidates.append(ema9)
+    anchor = float(pd.Series(candidates).median())
+    anchor = min(max_allowed, max(close_px + max(0.20, 0.10 * atr), anchor))
+
+    z_lo = max(close_px, anchor - half_band)
+    z_hi = min(max_allowed, anchor + half_band)
+    note = "limit pullback searah tren" if aligned_trend else "limit pullback konservatif — lawan tren"
+    return f"{_format_price_zone(z_lo, z_hi)} ({note})"
 
 
 # ==================== FILTER ANTI-SIDEWAYS M5 (10 CANDLE / 50 MENIT) ====================
@@ -720,6 +1043,7 @@ def detect_rest_structure_m5(df: pd.DataFrame):
     Deteksi struktur istirahat di tren kuat (Bull/Bear Flag M5):
     1. BREAKOUT LANJUT TREN (candle tutup menembus kotak istirahat)
     2. PRE-ALERT STRUKTUR ISTIRAHAT (kotak matang & EMA 9 sudah menyusul)
+    Return: (title, detail, direction, signal_kind)
     """
     curr = df.iloc[-1]
     atr = curr["atr"]
@@ -744,9 +1068,9 @@ def detect_rest_structure_m5(df: pd.DataFrame):
         ):
             return (
                 "🚀 <b>BREAKOUT LANJUT NAIK (Bull Flag M5)</b>",
-                f"Harga resmi tutup di atas kotak istirahat <b>{base_low:.2f}–{base_high:.2f}</b> "
-                f"(lebar {base_range:.2f} poin). Struktur tren naik lanjut!",
+                "",
                 "buy",
+                "flag_breakout",
             )
 
         if (
@@ -759,9 +1083,9 @@ def detect_rest_structure_m5(df: pd.DataFrame):
         ):
             return (
                 "☄️ <b>BREAKOUT LANJUT TURUN (Bear Flag M5)</b>",
-                f"Harga resmi tutup di bawah kotak istirahat <b>{base_low:.2f}–{base_high:.2f}</b> "
-                f"(lebar {base_range:.2f} poin). Struktur tren turun lanjut!",
+                "",
                 "sell",
+                "flag_breakout",
             )
 
     # --- 2. PRE-ALERT STRUKTUR ISTIRAHAT (Anti-Spam: hanya sekali saat baru matang) ---
@@ -770,17 +1094,15 @@ def detect_rest_structure_m5(df: pd.DataFrame):
         if f_dir == "buy":
             return (
                 "🏁 <b>PRE-ALERT STRUKTUR ISTIRAHAT BUY (Bull Flag M5)</b>",
-                f"Tren naik kuat sedang istirahat rapat di area <b>{base_low:.2f}–{base_high:.2f}</b> "
-                f"(lebar {base_range:.2f} poin) dan EMA 9 sudah menyusul. "
-                f"Pantau breakout solid di atas <b>{base_high:.2f}</b> (batal jika jebol {base_low:.2f}).",
+                "",
                 "buy",
+                "flag_prealert",
             )
         return (
             "🏁 <b>PRE-ALERT STRUKTUR ISTIRAHAT SELL (Bear Flag M5)</b>",
-            f"Tren turun kuat sedang istirahat rapat di area <b>{base_low:.2f}–{base_high:.2f}</b> "
-            f"(lebar {base_range:.2f} poin) dan EMA 9 sudah menyusul. "
-            f"Pantau breakout solid di bawah <b>{base_low:.2f}</b> (batal jika tembus {base_high:.2f}).",
+            "",
             "sell",
+            "flag_prealert",
         )
 
     return None
@@ -796,6 +1118,7 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
        - Lapis 1 (dekat): jarak <= 0.65 * ATR (batas 1.2 - 4.0 poin)
        - Lapis 2 (aba-aba awal): jarak <= 1.35 * ATR (batas 3.5 - 5.0 poin)
          jika warna candle searah calon flip & Close sudah menyeberang EMA 9
+    Return: (title, detail, direction, signal_kind)
     """
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
@@ -813,15 +1136,17 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
     if (not prev1_bull) and curr_bull:
         return (
             "🟢 <b>SAR M5 RESMI BERUBAH KE BUY</b>",
-            f"Titik SAR pertama muncul di BAWAH candle ({curr['psar']:.2f}). Arah berbalik dari Sell ke Buy.",
+            "",
             "buy",
+            "sar_flip",
         )
 
     if prev1_bull and (not curr_bull):
         return (
             "🔴 <b>SAR M5 RESMI BERUBAH KE SELL</b>",
-            f"Titik SAR pertama muncul di ATAS candle ({curr['psar']:.2f}). Arah berbalik dari Buy ke Sell.",
+            "",
             "sell",
+            "sar_flip",
         )
 
     # --- 2. PRE-ALERT (2 LAPIS): SAR AKAN SEGERA BERUBAH ---
@@ -865,20 +1190,11 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
         prev1_already_pre = (not prev1_bull) and prev1_approaching and (prev1_near_hit or prev1_early_hit)
 
         if (near_hit or early_hit) and approaching and not prev1_already_pre:
-            if near_hit:
-                detail = (
-                    f"SAR masih di atas, tapi jarak ke titik balik tinggal <b>{dist_to_flip:.2f} poin</b> "
-                    f"(tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke BUY)."
-                )
-            else:
-                detail = (
-                    f"Candle tutup HIJAU di atas EMA 9 ({curr['ema9']:.2f}) & jarak ke titik balik SAR tinggal "
-                    f"<b>{dist_to_flip:.2f} poin</b> (tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke BUY)."
-                )
             return (
                 "🟡 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE BUY</b>",
-                detail,
+                "",
                 "buy",
+                "sar_prealert",
             )
 
     # B. SAR saat ini masih BUY (di bawah), harga mendekati Next SAR -> AKAN BERUBAH KE SELL
@@ -916,20 +1232,11 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None):
         prev1_already_pre = prev1_bull and prev1_approaching and (prev1_near_hit or prev1_early_hit)
 
         if (near_hit or early_hit) and approaching and not prev1_already_pre:
-            if near_hit:
-                detail = (
-                    f"SAR masih di bawah, tapi jarak ke titik balik tinggal <b>{dist_to_flip:.2f} poin</b> "
-                    f"(tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke SELL)."
-                )
-            else:
-                detail = (
-                    f"Candle tutup MERAH di bawah EMA 9 ({curr['ema9']:.2f}) & jarak ke titik balik SAR tinggal "
-                    f"<b>{dist_to_flip:.2f} poin</b> (tembus <b>{next_sar:.2f}</b> di candle berjalan = SAR langsung balik ke SELL)."
-                )
             return (
                 "🟠 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE SELL</b>",
-                detail,
+                "",
                 "sell",
+                "sar_prealert",
             )
 
     return None
@@ -1239,6 +1546,7 @@ def main():
     sw_reason = sw_info["sw_reason"]
     breakout_note = sw_info["breakout_note"]
 
+    trend_dir, trend_display = determine_market_trend(df)
     active_flag = _check_flag_setup(df)
 
     # 1. Notifikasi khusus perubahan status Sideways (awal terbentuk / resmi tertutup)
@@ -1267,7 +1575,7 @@ def main():
     else:
         sw_text = "✅ TIDAK SIDEWAYS (Pasar Aktif)"
 
-    sw_banner = f"⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b> ({sw_reason})\n" if sideways else ""
+    sw_banner = "⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b>\n" if sideways else ""
 
     atr_val = float(curr["atr"])
     if atr_val < 4.0:
@@ -1299,7 +1607,16 @@ def main():
 
     # Kirim sinyal SAR / Struktur Istirahat jika ada (tetap dikirim meski bersamaan dengan transisi sideways)
     if signal:
-        title, detail, direction = signal
+        title, _detail, direction, signal_kind = signal
+        entry_text = calculate_data_driven_entry(
+            df=df,
+            signal_direction=direction,
+            signal_kind=signal_kind,
+            next_sar=next_sar,
+            sw_info=sw_info,
+            trend_dir=trend_dir,
+            active_flag=active_flag,
+        )
         is_sar_signal = "SAR M5" in title
         dot2_line = (
             f"Potensi Titik ke-2 SAR: {assess_dot2_sar_potential(df, direction, sideways=sideways)}\n"
@@ -1309,7 +1626,8 @@ def main():
         msg = (
             f"{title}\n"
             f"{sw_banner}"
-            f"{detail}\n\n"
+            f"Arah Tren: {trend_display}\n"
+            f"Titik Entri: {entry_text}\n\n"
             f"{dot2_line}"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
@@ -1321,7 +1639,7 @@ def main():
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
-        print(f"Sinyal M5 terkirim: {title} | Sideways={sideways}")
+        print(f"Sinyal M5 terkirim: {title} | Sideways={sideways} | Tren={trend_dir}")
         sent_any = True
 
     if sent_any:
@@ -1329,12 +1647,23 @@ def main():
 
     if TEST_MODE:
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
+        sample_entry = calculate_data_driven_entry(
+            df=df,
+            signal_direction=curr_dir,
+            signal_kind="sar_flip",
+            next_sar=next_sar,
+            sw_info=sw_info,
+            trend_dir=trend_dir,
+            active_flag=active_flag,
+        )
         sample_dot2 = assess_dot2_sar_potential(df, curr_dir, sideways=sideways)
         box_low = sw_info["box_low"]
         box_high = sw_info["box_high"]
         msg = (
             f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Struktur Istirahat + Notif Sideways)</b>\n"
-            f"Tidak ada sinyal SAR, Struktur Istirahat, maupun perubahan status Sideways pada candle M5 terbaru.\n\n"
+            f"{sw_banner}"
+            f"Arah Tren: {trend_display}\n"
+            f"Titik Entri ({curr_dir.upper()}): {sample_entry}\n\n"
             f"Simulasi Potensi Titik ke-2 ({curr_dir.upper()}): {sample_dot2}\n"
             f"Kotak 10 Candle: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
