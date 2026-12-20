@@ -587,6 +587,175 @@ def _is_steep_trend(df: pd.DataFrame, direction: str) -> bool:
     return adx_holding and steep_slopes and wide_fanning
 
 
+def _build_closed_m15_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Gabungkan (resample) data candle M5 menjadi candle M15 yang SUDAH RESMI TUTUP.
+    Candle M15 yang masih berjalan (misal saat bot cek di menit :05 atau :10) tidak diikutsertakan
+    agar posisi FVG M15 tetap stabil dan tidak berubah-ubah.
+    """
+    if "datetime" not in df.columns or len(df) < 12:
+        return pd.DataFrame(columns=["datetime", "open", "high", "low", "close"])
+
+    dt_s = pd.to_datetime(df["datetime"])
+    latest_m5_close = dt_s.iloc[-1] + pd.Timedelta(minutes=5)
+
+    tmp = df[["open", "high", "low", "close"]].copy()
+    tmp["m15_dt"] = dt_s.dt.floor("15min")
+
+    grouped = (
+        tmp.groupby("m15_dt", sort=True)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            m5_count=("close", "size"),
+        )
+        .reset_index()
+        .rename(columns={"m15_dt": "datetime"})
+    )
+
+    closed_mask = (grouped["datetime"] + pd.Timedelta(minutes=15) <= latest_m5_close) & (
+        grouped["m5_count"] >= 2
+    )
+    m15 = (
+        grouped.loc[closed_mask, ["datetime", "open", "high", "low", "close"]]
+        .sort_values("datetime")
+        .reset_index(drop=True)
+    )
+    return m15
+
+
+def _scan_unmitigated_fvg_m15(
+    df: pd.DataFrame,
+    direction: str,
+    atr_m5: float,
+    max_m15_bars: int = 32,
+) -> list[dict]:
+    """
+    Pindai FVG (Fair Value Gap) 3-candle pada TF M15 yang masih segar (unmitigated < 50% terisi):
+    - SELL -> Bearish FVG M15 (c3.high < c1.low, candle tengah bearish)
+    - BUY  -> Bullish FVG M15 (c3.low > c1.high, candle tengah bullish)
+    - Mengabaikan celah mini (< max(0.80, 0.25 * ATR M5)) dan celah lintas jeda pasar.
+    """
+    m15 = _build_closed_m15_df(df)
+    if len(m15) < 3 or atr_m5 <= 0:
+        return []
+
+    sub_m15 = m15.iloc[-min(len(m15), max_m15_bars + 2) :].reset_index(drop=True)
+    m5_dts = pd.to_datetime(df["datetime"])
+    m5_highs = df["high"].to_numpy(dtype=float)
+    m5_lows = df["low"].to_numpy(dtype=float)
+
+    min_gap = max(0.80, 0.25 * atr_m5)
+    results = []
+
+    for i in range(2, len(sub_m15)):
+        c1 = sub_m15.iloc[i - 2]
+        c2 = sub_m15.iloc[i - 1]
+        c3 = sub_m15.iloc[i]
+
+        # Pastikan 3 candle M15 berurutan tanpa jeda tutup pasar
+        if (c3["datetime"] - c1["datetime"]) > pd.Timedelta(minutes=35):
+            continue
+
+        c3_end = c3["datetime"] + pd.Timedelta(minutes=15)
+        subseq_mask = (m5_dts >= c3_end).to_numpy()
+
+        if direction == "sell":
+            if not (float(c2["close"]) < float(c2["open"]) and float(c3["high"]) < float(c1["low"])):
+                continue
+            gap_low = float(c3["high"])
+            gap_high = float(c1["low"])
+            gap_size = gap_high - gap_low
+            if gap_size < min_gap:
+                continue
+
+            fvg_mid = (gap_low + gap_high) / 2.0
+            eff_edge = gap_low
+            if subseq_mask.any():
+                max_sub_h = float(m5_highs[subseq_mask].max())
+                if max_sub_h >= fvg_mid:
+                    continue
+                if max_sub_h > gap_low:
+                    eff_edge = max_sub_h
+                if (gap_high - eff_edge) < min_gap:
+                    continue
+
+            results.append(
+                {
+                    "gap_low": gap_low,
+                    "gap_high": gap_high,
+                    "eff_edge": eff_edge,
+                    "mid": fvg_mid,
+                    "fvg_dt": c2["datetime"],
+                }
+            )
+        else:
+            if not (float(c2["close"]) > float(c2["open"]) and float(c3["low"]) > float(c1["high"])):
+                continue
+            gap_low = float(c1["high"])
+            gap_high = float(c3["low"])
+            gap_size = gap_high - gap_low
+            if gap_size < min_gap:
+                continue
+
+            fvg_mid = (gap_low + gap_high) / 2.0
+            eff_edge = gap_high
+            if subseq_mask.any():
+                min_sub_l = float(m5_lows[subseq_mask].min())
+                if min_sub_l <= fvg_mid:
+                    continue
+                if min_sub_l < gap_high:
+                    eff_edge = min_sub_l
+                if (eff_edge - gap_low) < min_gap:
+                    continue
+
+            results.append(
+                {
+                    "gap_low": gap_low,
+                    "gap_high": gap_high,
+                    "eff_edge": eff_edge,
+                    "mid": fvg_mid,
+                    "fvg_dt": c2["datetime"],
+                }
+            )
+
+    return results
+
+
+def _format_nearest_fvg_m15_text(df: pd.DataFrame, direction: str, atr_m5: float) -> str:
+    """Ringkasan 1 baris FVG M15 segar terdekat di arah pullback (khusus tampilan TEST MODE)."""
+    if len(df) < 12 or atr_m5 <= 0:
+        return "Tidak ada"
+
+    close_px = float(df.iloc[-1]["close"])
+    fvgs = _scan_unmitigated_fvg_m15(df, direction=direction, atr_m5=atr_m5)
+    if not fvgs:
+        return "Tidak ada"
+
+    max_watch = max(12.0, 2.8 * atr_m5)
+    candidates = []
+    for f in fvgs:
+        if direction == "sell":
+            if f["mid"] <= close_px:
+                continue
+            dist = max(0.0, f["eff_edge"] - close_px)
+        else:
+            if f["mid"] >= close_px:
+                continue
+            dist = max(0.0, close_px - f["eff_edge"])
+        if dist <= max_watch:
+            candidates.append((dist, -f["fvg_dt"].value, f))
+
+    if not candidates:
+        return "Tidak ada (di sekitar harga)"
+
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    best = candidates[0][2]
+    return f"<b>{best['gap_low']:.2f} – {best['gap_high']:.2f}</b> (50%: {best['mid']:.2f})"
+
+
 def _find_stronger_magnet_behind_ema9(
     df: pd.DataFrame,
     direction: str,
@@ -595,10 +764,11 @@ def _find_stronger_magnet_behind_ema9(
     is_steep: bool = False,
 ):
     """
-    Pindai apakah di belakang EMA 9 (searah koreksi) terdapat area magnet yang lebih kuat
+    Pindai apakah di belakang EMA 9 M5 (searah koreksi) terdapat area magnet yang lebih kuat
     yang berpotensi membuat harga menembus EMA 9 dulu sebelum berbalik:
-    1. Klaster struktur SBR/RBS (pivot swing 5-candle dari 35 candle terakhir) atau atap/lantai Flag di belakang EMA 9
-    2. EMA 21 / EMA 50 yang berada cukup dekat di belakang EMA 9 (masih dalam jangkauan koreksi & di dalam SAR)
+    1. FVG M15 segar (unmitigated < 50%, dari candle M15 yang resmi tutup, area bibir masuk s/d 50%)
+    2. Klaster struktur SBR/RBS M5 (pivot swing 5-candle dari 35 candle terakhir) atau atap/lantai Flag
+    3. EMA 21 / EMA 50 M5 yang berada cukup dekat di belakang EMA 9 (masih dalam jangkauan koreksi & di dalam SAR)
 
     Return dict {'z_lo', 'z_hi', 'reason', 'inval_text'} atau None jika tidak ada magnet lebih kuat.
     """
@@ -623,10 +793,12 @@ def _find_stronger_magnet_behind_ema9(
     if is_steep:
         ema21_max_dist = max(3.50, 0.90 * atr)
         struct_max_dist = max(3.50, 0.85 * atr)
+        fvg_max_dist = max(3.50, 0.90 * atr)
     else:
         ema21_mult = 1.20 if atr >= 4.50 else 1.10
         ema21_max_dist = max(4.50, ema21_mult * atr)
         struct_max_dist = max(4.20, 1.05 * atr)
+        fvg_max_dist = max(4.50, 1.15 * atr)
     ema50_max_dist = max(4.00, 1.00 * atr)
 
     # Batas pengaman SAR (berlaku jika SAR sudah berada di sisi pelindung sinyal)
@@ -637,20 +809,68 @@ def _find_stronger_magnet_behind_ema9(
 
     if direction == "sell":
         min_level = ema9 + min_sep
-        max_level = ema9 + max(ema21_max_dist, struct_max_dist)
+        max_level = ema9 + max(ema21_max_dist, struct_max_dist, fvg_max_dist)
         if sar_guards:
             max_level = min(max_level, psar - safety_pad)
         if max_level <= min_level:
             return None
     else:
         max_level = ema9 - min_sep
-        min_level = ema9 - max(ema21_max_dist, struct_max_dist)
+        min_level = ema9 - max(ema21_max_dist, struct_max_dist, fvg_max_dist)
         if sar_guards:
             min_level = max(min_level, psar + safety_pad)
         if max_level <= min_level:
             return None
 
-    # --- 1. Cek Magnet Struktur Horizontal (SBR / RBS / Swing 5-bar / Batas Flag) ---
+    max_zone_width = max(1.50, min(2.80, 0.50 * atr))
+
+    # --- 1. Cek Magnet FVG M15 Segar (Unmitigated) di belakang EMA 9 ---
+    best_fvg = None  # dict: {f_lo, f_hi, gap_low, gap_high, mid}
+    fvg_candidates = []
+    for fvg in _scan_unmitigated_fvg_m15(df, direction=direction, atr_m5=atr):
+        if direction == "sell":
+            limit_hi = min(max_level, ema9 + fvg_max_dist)
+            starts_behind = min_level <= fvg["eff_edge"] <= limit_hi
+            mid_behind = fvg["eff_edge"] < min_level <= fvg["mid"] <= limit_hi
+            if not (starts_behind or mid_behind):
+                continue
+            f_lo = max(min_level, fvg["eff_edge"])
+            if f_lo <= close_px:
+                continue
+            f_hi = min(max_level, fvg["mid"])
+            if f_hi < f_lo:
+                f_hi = min(max_level, fvg["gap_high"], f_lo + max_zone_width)
+            f_hi = min(f_hi, f_lo + max_zone_width)
+            dist_ema9 = abs(f_lo - ema9)
+            fvg_candidates.append((dist_ema9, -fvg["fvg_dt"].value, f_lo, f_hi, fvg))
+        else:
+            limit_lo = max(min_level, ema9 - fvg_max_dist)
+            starts_behind = limit_lo <= fvg["eff_edge"] <= max_level
+            mid_behind = limit_lo <= fvg["mid"] <= max_level < fvg["eff_edge"]
+            if not (starts_behind or mid_behind):
+                continue
+            f_hi = min(max_level, fvg["eff_edge"])
+            if f_hi >= close_px:
+                continue
+            f_lo = max(min_level, fvg["mid"])
+            if f_lo > f_hi:
+                f_lo = max(min_level, fvg["gap_low"], f_hi - max_zone_width)
+            f_lo = max(f_lo, f_hi - max_zone_width)
+            dist_ema9 = abs(ema9 - f_hi)
+            fvg_candidates.append((dist_ema9, -fvg["fvg_dt"].value, f_lo, f_hi, fvg))
+
+    if fvg_candidates:
+        fvg_candidates.sort(key=lambda x: (x[0], x[1]))
+        _, _, f_lo, f_hi, fvg_obj = fvg_candidates[0]
+        best_fvg = {
+            "f_lo": min(f_lo, f_hi),
+            "f_hi": max(f_lo, f_hi),
+            "gap_low": fvg_obj["gap_low"],
+            "gap_high": fvg_obj["gap_high"],
+            "mid": fvg_obj["mid"],
+        }
+
+    # --- 2. Cek Magnet Struktur Horizontal M5 (SBR / RBS / Swing 5-bar / Batas Flag) ---
     hist_start = max(0, len(df) - 36)
     hist_end = max(hist_start, len(df) - 2)
     hist = df.iloc[hist_start:hist_end]
@@ -737,7 +957,7 @@ def _find_stronger_magnet_behind_ema9(
             best_w, _, best_px, best_lbl = valid_clusters[0]
             best_struct = (best_px, best_w, best_lbl)
 
-    # --- 2. Cek Magnet EMA 21 / EMA 50 di belakang EMA 9 ---
+    # --- 3. Cek Magnet EMA 21 / EMA 50 M5 di belakang EMA 9 ---
     best_ema = None  # (level, name)
     if direction == "sell":
         if min_level <= ema21 <= min(max_level, ema9 + ema21_max_dist):
@@ -750,16 +970,36 @@ def _find_stronger_magnet_behind_ema9(
         elif max(min_level, ema9 - ema50_max_dist) <= ema50 <= max_level:
             best_ema = (ema50, "EMA 50")
 
-    if best_struct is None and best_ema is None:
+    if best_fvg is None and best_struct is None and best_ema is None:
         return None
 
-    # --- 3. Hitung Zona Area 2 (Magnet Kuat) yang presisi & tidak terlalu lebar ---
+    # --- 4. Hitung Zona Area 2 (Magnet Kuat) yang presisi & tidak terlalu lebar ---
     zone_pad = max(0.45, min(1.40, 0.30 * atr))
     struct_band = max(0.35, min(0.85, 0.18 * atr))
-    max_zone_width = max(1.50, min(2.80, 0.50 * atr))
 
     if direction == "sell":
-        if best_struct is not None and best_ema is not None:
+        if best_fvg is not None:
+            f_lo = best_fvg["f_lo"]
+            f_hi = best_fvg["f_hi"]
+            fvg_range = f"{best_fvg['gap_low']:.2f}–{best_fvg['gap_high']:.2f}"
+            if best_ema is not None:
+                e_px, e_name = best_ema
+                if e_px >= f_lo:
+                    z_lo = f_lo
+                    z_hi = min(max_level, max(f_hi, min(e_px, f_lo + max_zone_width)))
+                else:
+                    z_lo = max(min_level, e_px)
+                    z_hi = min(max_level, max(f_hi, f_lo), z_lo + max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju FVG M15 {fvg_range} &amp; arah {e_name} {e_px:.2f}"
+            elif best_struct is not None:
+                s_px, _, s_lbl = best_struct
+                z_lo = max(min_level, min(f_lo, s_px))
+                z_hi = min(max_level, max(f_hi, s_px), z_lo + max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju FVG M15 {fvg_range} &amp; {s_lbl} {s_px:.2f}"
+            else:
+                z_lo, z_hi = f_lo, f_hi
+                reason = f"rawan tembus EMA 9 menuju FVG M15 {fvg_range} (bibir–50%)"
+        elif best_struct is not None and best_ema is not None:
             s_px, _, s_lbl = best_struct
             e_px, e_name = best_ema
             if e_px >= s_px:
@@ -783,7 +1023,28 @@ def _find_stronger_magnet_behind_ema9(
 
         inval_text = f" | batal &gt; SAR {psar:.2f}" if sar_guards else ""
     else:
-        if best_struct is not None and best_ema is not None:
+        if best_fvg is not None:
+            f_lo = best_fvg["f_lo"]
+            f_hi = best_fvg["f_hi"]
+            fvg_range = f"{best_fvg['gap_low']:.2f}–{best_fvg['gap_high']:.2f}"
+            if best_ema is not None:
+                e_px, e_name = best_ema
+                if e_px <= f_hi:
+                    z_hi = f_hi
+                    z_lo = max(min_level, min(f_lo, max(e_px, f_hi - max_zone_width)))
+                else:
+                    z_hi = min(max_level, e_px)
+                    z_lo = max(min_level, min(f_lo, f_hi), z_hi - max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju FVG M15 {fvg_range} &amp; arah {e_name} {e_px:.2f}"
+            elif best_struct is not None:
+                s_px, _, s_lbl = best_struct
+                z_hi = min(max_level, max(f_hi, s_px))
+                z_lo = max(min_level, min(f_lo, s_px), z_hi - max_zone_width)
+                reason = f"rawan tembus EMA 9 menuju FVG M15 {fvg_range} &amp; {s_lbl} {s_px:.2f}"
+            else:
+                z_lo, z_hi = f_lo, f_hi
+                reason = f"rawan tembus EMA 9 menuju FVG M15 {fvg_range} (bibir–50%)"
+        elif best_struct is not None and best_ema is not None:
             s_px, _, s_lbl = best_struct
             e_px, e_name = best_ema
             if e_px <= s_px:
@@ -853,7 +1114,7 @@ def calculate_data_driven_entry(
       * Selalu berikan angka zona entri dekat EMA 9 (tanpa memaksa tunggu tembus EMA 21/50).
       * Jika tren sedang SANGAT CURAM, beri keterangan eksplisit bahwa tren sangat curam sehingga
         bisa langsung ambil di EMA 9.
-      * Jika terdeteksi magnet yang lebih kuat di belakang EMA 9 (SBR/RBS atau EMA 21/50 dalam
+      * Jika terdeteksi magnet yang lebih kuat di belakang EMA 9 (FVG M15 segar, SBR/RBS, atau EMA 21/50 dalam
         jangkauan wajar & di dalam SAR), tampilkan 2 area (Area 1 EMA 9 & Area 2 Magnet Kuat).
         Jika tidak ada magnet lebih kuat, tampilkan 1 area saja.
     - Syarat "Tunggu breakout" hanya dipakai ketika pasar benar-benar berstatus SIDEWAYS.
@@ -2137,15 +2398,17 @@ def main():
             active_flag=active_flag,
         )
         sample_dot2 = assess_dot2_sar_potential(df, curr_dir, sideways=sideways)
+        fvg_m15_text = _format_nearest_fvg_m15_text(df, sample_dir, atr_val)
         box_low = sw_info["box_low"]
         box_high = sw_info["box_high"]
         sample_sep = "" if sample_entry.startswith("\n") else " "
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Struktur Istirahat + Notif Sideways)</b>\n"
+            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (SAR + Struktur Istirahat + FVG M15 + Notif Sideways)</b>\n"
             f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
             f"Titik Entri {sample_dir.upper()}:{sample_sep}{sample_entry}\n\n"
             f"Simulasi Potensi Titik ke-2 ({curr_dir.upper()}): {sample_dot2}\n"
+            f"FVG M15 Segar ({sample_dir.upper()}): {fvg_m15_text}\n"
             f"Kotak 10 Candle: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
