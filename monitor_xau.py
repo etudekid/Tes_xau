@@ -1137,12 +1137,42 @@ def calculate_data_driven_entry(
     box_high = float(sw_info["box_high"])
     bo_margin = max(0.80, 0.30 * atr)
     aligned_trend = (signal_direction == trend_dir)
-    wall_note = _build_ema_wall_note(close_px, ema21, ema50, atr, signal_direction)
+    wall_note = ""
 
-    # 0. Syarat "Tunggu breakout" HANYA keluar saat pasar benar-benar SIDEWAYS
+    # 0. Syarat "Tunggu breakout" / Pre-Alert Breakout HANYA keluar saat pasar benar-benar SIDEWAYS
     if sideways:
         bo_margin_2c = max(0.60, 0.22 * atr)
         box_label = "kotak terkunci" if sw_info.get("box_locked") else "kotak sideways 10 candle"
+
+        if signal_kind == "sideways_breakout_prealert":
+            if signal_direction == "buy":
+                bo_1c = box_high + bo_margin
+                bo_2c = box_high + bo_margin_2c
+                if close_px <= box_high:
+                    dist_pts = box_high - close_px
+                    return (
+                        f"Siap breakout &gt; <b>{bo_1c:.2f}</b> "
+                        f"(jarak {dist_pts:.2f} poin ke atap {box_label} {box_low:.2f}–{box_high:.2f})"
+                    )
+                over_pts = close_px - box_high
+                return (
+                    f"Siap konfirmasi candle ke-2 &gt; <b>{bo_2c:.2f}</b> "
+                    f"(sudah +{over_pts:.2f} poin di atas atap {box_label} {box_low:.2f}–{box_high:.2f})"
+                )
+
+            bo_1c = box_low - bo_margin
+            bo_2c = box_low - bo_margin_2c
+            if close_px >= box_low:
+                dist_pts = close_px - box_low
+                return (
+                    f"Siap breakout &lt; <b>{bo_1c:.2f}</b> "
+                    f"(jarak {dist_pts:.2f} poin ke lantai {box_label} {box_low:.2f}–{box_high:.2f})"
+                )
+            over_pts = box_low - close_px
+            return (
+                f"Siap konfirmasi candle ke-2 &lt; <b>{bo_2c:.2f}</b> "
+                f"(sudah -{over_pts:.2f} poin di bawah lantai {box_label} {box_low:.2f}–{box_high:.2f})"
+            )
 
         if signal_kind == "sar_prealert":
             if signal_direction == "buy":
@@ -1396,7 +1426,7 @@ def calculate_data_driven_entry(
         )
         return _format_entry_output(
             _format_price_zone(z_lo, z_hi),
-            f"{base_note} | pemicu flip SAR di {next_sar:.2f}{wall_note}",
+            f"{base_note}",
             magnet,
         )
 
@@ -1885,6 +1915,120 @@ def build_sideways_event_signal(sw_info: dict):
     return title, detail
 
 
+def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_high: float) -> str:
+    """
+    Evaluasi apakah candle terakhir pada `sub_df` sudah berada pada jarak siap breakout
+    dari kotak sideways terkunci `(box_low, box_high)` tanpa ketinggalan / terlalu jauh:
+    - Dari dalam kotak: jarak ke batas kotak <= min(2.20, max(0.80, 0.45 * ATR), max(0.60, 0.28 * lebar_kotak))
+      dengan arah momentum menekan batas kotak & tidak ditolak ekor ekstrem.
+    - Baru menembus tipis (menunggu konfirmasi candle ke-2): lewat batas kotak <= max(1.80, 0.55 * ATR).
+    Return: "buy" | "sell" | ""
+    """
+    if len(sub_df) < 3 or box_high <= box_low:
+        return ""
+
+    curr = sub_df.iloc[-1]
+    prev1 = sub_df.iloc[-2]
+    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 0.0
+    if atr <= 0:
+        return ""
+
+    open_px = float(curr["open"])
+    high_px = float(curr["high"])
+    low_px = float(curr["low"])
+    close_px = float(curr["close"])
+    prev1_close = float(prev1["close"])
+    ema9 = float(curr["ema9"])
+
+    box_width = box_high - box_low
+    raw_dist = min(2.20, max(0.80, 0.45 * atr))
+    watch_dist = min(raw_dist, max(0.60, 0.28 * box_width))
+    max_over = max(1.80, 0.55 * atr)
+
+    candle_range = max(0.01, high_px - low_px)
+    upper_wick = high_px - max(open_px, close_px)
+    lower_wick = min(open_px, close_px) - low_px
+
+    # Cek potensi breakout NAIK menuju / menembus tipis atap kotak terkunci
+    momentum_up = (close_px > open_px) or (close_px > prev1_close and close_px >= ema9)
+    not_overext_up = (close_px - ema9) <= max(4.50, 1.35 * atr)
+    dist_top = box_high - close_px
+    approaching_up = (
+        0.0 <= dist_top <= watch_dist
+        and momentum_up
+        and not_overext_up
+        and ((upper_wick <= 0.45 * candle_range) or (dist_top <= 0.45 * watch_dist))
+    )
+    early_poke_up = (
+        0.0 < (close_px - box_high) <= max_over
+        and momentum_up
+        and not_overext_up
+    )
+    if approaching_up or early_poke_up:
+        return "buy"
+
+    # Cek potensi breakout TURUN menuju / menembus tipis lantai kotak terkunci
+    momentum_down = (close_px < open_px) or (close_px < prev1_close and close_px <= ema9)
+    not_overext_down = (ema9 - close_px) <= max(4.50, 1.35 * atr)
+    dist_bot = close_px - box_low
+    approaching_down = (
+        0.0 <= dist_bot <= watch_dist
+        and momentum_down
+        and not_overext_down
+        and ((lower_wick <= 0.45 * candle_range) or (dist_bot <= 0.45 * watch_dist))
+    )
+    early_poke_down = (
+        0.0 < (box_low - close_px) <= max_over
+        and momentum_down
+        and not_overext_down
+    )
+    if approaching_down or early_poke_down:
+        return "sell"
+
+    return ""
+
+
+def detect_sideways_breakout_prealert(df: pd.DataFrame, sw_info: dict):
+    """
+    Kirim Pre-Alert khusus saat pasar sedang SIDEWAYS dan harga sudah mendekati / mulai menekan
+    batas kotak terkunci sehingga trader bisa bersiap sebelum breakout resmi terjadi.
+    Dilengkapi anti-spam agar tidak mengirim ulang berturut-turut di arah yang sama.
+    Return: (title, detail, direction, signal_kind) | None
+    """
+    if not sw_info.get("curr_sideways"):
+        return None
+
+    box_low = float(sw_info.get("box_low", 0.0))
+    box_high = float(sw_info.get("box_high", 0.0))
+    if box_high <= box_low:
+        return None
+
+    curr_dir = _eval_sideways_bo_prealert_bar(df, box_low, box_high)
+    if not curr_dir:
+        return None
+
+    # Anti-spam: jangan kirim ulang jika candle sebelumnya (saat juga sideways) sudah memicu pre-alert arah sama
+    if sw_info.get("prev_sideways") and len(df) >= 4:
+        prev_dir = _eval_sideways_bo_prealert_bar(df.iloc[:-1], box_low, box_high)
+        if prev_dir == curr_dir:
+            print(f"Pre-Alert Breakout Sideways {curr_dir.upper()} ditahan: sudah dikirim di candle sebelumnya.")
+            return None
+
+    if curr_dir == "buy":
+        return (
+            "🟡 <b>PRE-ALERT SIDEWAYS M5: MAU BREAKOUT NAIK</b>",
+            "",
+            "buy",
+            "sideways_breakout_prealert",
+        )
+    return (
+        "🟠 <b>PRE-ALERT SIDEWAYS M5: MAU BREAKOUT TURUN</b>",
+        "",
+        "sell",
+        "sideways_breakout_prealert",
+    )
+
+
 # ==================== DETEKSI STRUKTUR ISTIRAHAT (BULL/BEAR FLAG M5) ====================
 
 def _check_flag_setup(sub_df: pd.DataFrame):
@@ -1974,9 +2118,9 @@ def _check_flag_setup(sub_df: pd.DataFrame):
 
 def detect_rest_structure_m5(df: pd.DataFrame):
     """
-    Deteksi struktur istirahat di tren kuat (Bull/Bear Flag M5):
-    1. BREAKOUT LANJUT TREN (candle tutup menembus kotak istirahat)
-    2. PRE-ALERT STRUKTUR ISTIRAHAT (kotak matang & EMA 9 sudah menyusul)
+    Deteksi Pre-Alert struktur istirahat di tren kuat (Bull/Bear Flag M5):
+    Hanya mengirim PRE-ALERT saat kotak istirahat baru matang & EMA 9 menyusul (anti-spam).
+    Tidak mengirim sinyal breakout resmi.
     Return: (title, detail, direction, signal_kind)
     """
     curr = df.iloc[-1]
@@ -1987,42 +2131,7 @@ def detect_rest_structure_m5(df: pd.DataFrame):
     prev_flag = _check_flag_setup(df.iloc[:-1])
     curr_flag = _check_flag_setup(df)
 
-    # --- 1. KONFIRMASI BREAKOUT LANJUT TREN ---
-    if prev_flag is not None:
-        f_dir, base_high, base_low, base_range = prev_flag
-        body = abs(curr["close"] - curr["open"])
-
-        if (
-            f_dir == "buy"
-            and curr["close"] > curr["open"]
-            and curr["close"] > base_high
-            and bool(curr["psar_bull"])
-            and curr["ema9"] > curr["ema21"] > curr["ema50"]
-            and body >= (0.25 * atr)
-        ):
-            return (
-                "🚀 <b>BREAKOUT LANJUT NAIK (Bull Flag M5)</b>",
-                "",
-                "buy",
-                "flag_breakout",
-            )
-
-        if (
-            f_dir == "sell"
-            and curr["close"] < curr["open"]
-            and curr["close"] < base_low
-            and (not bool(curr["psar_bull"]))
-            and curr["ema9"] < curr["ema21"] < curr["ema50"]
-            and body >= (0.25 * atr)
-        ):
-            return (
-                "☄️ <b>BREAKOUT LANJUT TURUN (Bear Flag M5)</b>",
-                "",
-                "sell",
-                "flag_breakout",
-            )
-
-    # --- 2. PRE-ALERT STRUKTUR ISTIRAHAT (Anti-Spam: hanya sekali saat baru matang) ---
+    # Hanya kirim PRE-ALERT STRUKTUR ISTIRAHAT (sekali saat baru matang)
     if curr_flag is not None and prev_flag is None:
         f_dir, base_high, base_low, base_range = curr_flag
         if f_dir == "buy":
@@ -2214,32 +2323,16 @@ def _is_ema9_bounce_confirm_candle(sub_df: pd.DataFrame, direction: str) -> bool
 
 def detect_ema9_pullback_m5(df: pd.DataFrame):
     """
-    Deteksi 2 tahap Pullback EMA 9 searah tren kuat (tanpa menunggu titik SAR berbalik):
-    1. KONFIRMASI PANTULAN EMA 9 (candle tutup kembali searah tren di sisi valid EMA 9)
-    2. PRE-ALERT PULLBACK EMA 9 (candle koreksi menyentuh EMA 9 & bertahan aman sebelum EMA 21)
+    Deteksi Pre-Alert Pullback EMA 9 searah tren kuat (tanpa menunggu titik SAR berbalik):
+    Hanya mengirim PRE-ALERT saat candle koreksi pertama kali menyentuh EMA 9 & bertahan aman
+    sebelum EMA 21 (anti-spam). Tidak mengirim sinyal konfirmasi lanjutan.
     Return: (title, detail, direction, signal_kind)
     """
     strong_dir = _strong_3ema_trend_dir(df)
     if not strong_dir:
         return None
 
-    # Tahap 2 dicek lebih dulu: konfirmasi pantulan searah tren
-    if _is_ema9_bounce_confirm_candle(df, strong_dir):
-        if strong_dir == "buy":
-            return (
-                "🟢 <b>KONFIRMASI PANTULAN EMA 9 BUY</b>",
-                "",
-                "buy",
-                "ema9_pullback_confirm",
-            )
-        return (
-            "🔴 <b>KONFIRMASI PANTULAN EMA 9 SELL</b>",
-            "",
-            "sell",
-            "ema9_pullback_confirm",
-        )
-
-    # Tahap 1: pre-alert saat candle koreksi pertama kali menyentuh EMA 9 (anti-spam)
+    # Hanya kirim PRE-ALERT saat candle koreksi pertama kali menyentuh EMA 9 (anti-spam)
     if _is_ema9_pullback_candle(df, strong_dir) and (not _is_ema9_pullback_candle(df.iloc[:-1], strong_dir)):
         if strong_dir == "buy":
             return (
@@ -2318,17 +2411,20 @@ def _is_weak_counter_trend_sar(df: pd.DataFrame, sar_dir: str, sideways: bool) -
 
 def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None, sideways: bool = False):
     """
-    Deteksi:
-    1. SAR RESMI BERUBAH (titik pertama muncul di sisi berlawanan)
-    2. PRE-ALERT SAR AKAN BERUBAH (2 lapis):
-       - Lapis 1 (dekat): jarak <= 0.65 * ATR (batas 1.2 - 4.0 poin)
-       - Lapis 2 (aba-aba awal): jarak <= 1.35 * ATR (batas 3.5 - 5.0 poin)
-         jika warna candle searah calon flip & Close sudah menyeberang EMA 9
-    Dilengkapi penyaring:
-    - Tahan Flip SAR / Pre-Alert SAR lawan tren yang lemah saat 3 EMA masih kuat & belum sentuh EMA 21.
-    - Tahan duplikasi SAR yang telat/melar (> 1.0x ATR dari EMA 9) tepat setelah Konfirmasi Pantulan EMA 9.
+    Deteksi PRE-ALERT SAR AKAN BERUBAH (2 lapis) saat pasar aktif (tidak sideways):
+    - Lapis 1 (dekat): jarak <= 0.75 * ATR (batas 1.5 - 4.5 poin)
+    - Lapis 2 (aba-aba awal): jarak <= 1.40 * ATR (batas 3.5 - 6.0 poin)
+      jika warna candle searah calon flip & Close sudah menyeberang EMA 9
+    Aturan:
+    - Tidak mengirim sinyal SAR resmi berpindah (hanya Pre-Alert).
+    - Tidak mengirim Pre-Alert SAR saat pasar sedang SIDEWAYS.
+    - Tahan Pre-Alert SAR lawan tren yang lemah saat 3 EMA masih kuat & belum sentuh EMA 21.
+    - Tahan duplikasi Pre-Alert SAR tepat setelah pantulan EMA 9 searah.
     Return: (title, detail, direction, signal_kind)
     """
+    if sideways:
+        return None
+
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
     prev2 = df.iloc[-3]
@@ -2341,42 +2437,15 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None, si
     curr_bull = bool(curr["psar_bull"])
     prev1_bull = bool(prev1["psar_bull"])
 
-    # --- 1. KONFIRMASI: SAR BARU SAJA RESMI BERUBAH ---
-    if (not prev1_bull) and curr_bull:
-        if _is_weak_counter_trend_sar(df, "buy", sideways=sideways):
-            print("SAR Flip BUY ditahan: lawan tren 3 EMA kuat & harga belum menyentuh EMA 21.")
-            return None
-        dist_ema9 = float(curr["close"]) - float(curr["ema9"])
-        if (not sideways) and dist_ema9 > (1.00 * atr) and _had_recent_ema9_bounce_without_ema21_touch(df, "buy"):
-            print("SAR Flip BUY ditahan: sudah terkonfirmasi lebih awal di Pantulan EMA 9 & harga kini sudah melar.")
-            return None
-        return (
-            "🟢 <b>SAR M5 RESMI BERUBAH KE BUY</b>",
-            "",
-            "buy",
-            "sar_flip",
-        )
+    # Jika SAR baru saja resmi pindah pada candle ini, tidak perlu kirim sinyal resmi pindah
+    if prev1_bull != curr_bull:
+        return None
 
-    if prev1_bull and (not curr_bull):
-        if _is_weak_counter_trend_sar(df, "sell", sideways=sideways):
-            print("SAR Flip SELL ditahan: lawan tren 3 EMA kuat & harga belum menyentuh EMA 21.")
-            return None
-        dist_ema9 = float(curr["ema9"]) - float(curr["close"])
-        if (not sideways) and dist_ema9 > (1.00 * atr) and _had_recent_ema9_bounce_without_ema21_touch(df, "sell"):
-            print("SAR Flip SELL ditahan: sudah terkonfirmasi lebih awal di Pantulan EMA 9 & harga kini sudah melar.")
-            return None
-        return (
-            "🔴 <b>SAR M5 RESMI BERUBAH KE SELL</b>",
-            "",
-            "sell",
-            "sar_flip",
-        )
-
-    # --- 2. PRE-ALERT (2 LAPIS): SAR AKAN SEGERA BERUBAH ---
-    near_limit = min(4.0, max(1.2, 0.65 * atr))
-    early_limit = min(5.0, max(3.5, 1.35 * atr))
-    prev1_near_limit = min(4.0, max(1.2, 0.65 * prev1_atr))
-    prev1_early_limit = min(5.0, max(3.5, 1.35 * prev1_atr))
+    # --- PRE-ALERT (2 LAPIS): SAR AKAN SEGERA BERUBAH ---
+    near_limit = min(4.5, max(1.5, 0.75 * atr))
+    early_limit = min(6.0, max(3.5, 1.40 * atr))
+    prev1_near_limit = min(4.5, max(1.5, 0.75 * prev1_atr))
+    prev1_early_limit = min(6.0, max(3.5, 1.40 * prev1_atr))
 
     # A. SAR saat ini masih SELL (di atas), harga mendekati Next SAR -> AKAN BERUBAH KE BUY
     if not curr_bull:
@@ -2386,8 +2455,8 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None, si
         if _is_weak_counter_trend_sar(df, "buy", sideways=sideways):
             print("Pre-Alert SAR BUY ditahan: lawan tren 3 EMA kuat & harga belum menyentuh EMA 21.")
             return None
-        if (not sideways) and _had_recent_ema9_bounce_without_ema21_touch(df, "buy", lookback=3):
-            print("Pre-Alert SAR BUY ditahan: Konfirmasi Pantulan EMA 9 BUY baru saja keluar.")
+        if _had_recent_ema9_bounce_without_ema21_touch(df, "buy", lookback=3):
+            print("Pre-Alert SAR BUY ditahan: pantulan EMA 9 BUY sudah berjalan.")
             return None
 
         dist_to_flip = next_sar - float(curr["close"])
@@ -2434,8 +2503,8 @@ def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None, si
         if _is_weak_counter_trend_sar(df, "sell", sideways=sideways):
             print("Pre-Alert SAR SELL ditahan: lawan tren 3 EMA kuat & harga belum menyentuh EMA 21.")
             return None
-        if (not sideways) and _had_recent_ema9_bounce_without_ema21_touch(df, "sell", lookback=3):
-            print("Pre-Alert SAR SELL ditahan: Konfirmasi Pantulan EMA 9 SELL baru saja keluar.")
+        if _had_recent_ema9_bounce_without_ema21_touch(df, "sell", lookback=3):
+            print("Pre-Alert SAR SELL ditahan: pantulan EMA 9 SELL sudah berjalan.")
             return None
 
         dist_to_flip = float(curr["close"]) - next_sar
@@ -2784,27 +2853,21 @@ def main():
     trend_dir, trend_display = determine_market_trend(df)
     active_flag = _check_flag_setup(df)
 
-    # 1. Notifikasi khusus perubahan status Sideways (awal terbentuk / resmi tertutup)
-    sw_event_signal = build_sideways_event_signal(sw_info)
-
-    # 2. Urutan prioritas sinyal entri:
-    #    Struktur Istirahat (Bull/Bear Flag) -> Pullback EMA 9 (2 tahap) -> SAR Titik ke-1 / Pre-Alert SAR (tersaring)
+    # Urutan prioritas sinyal (HANYA PRE-ALERT, tanpa sinyal resmi pindah / breakout resmi):
+    # - Saat SIDEWAYS: tidak kirim pre-alert biasa, HANYA kirim Pre-Alert saat sideways mau breakout.
+    # - Saat PASAR AKTIF: Pre-Alert Struktur Istirahat -> Pre-Alert Pullback EMA 9 -> Pre-Alert SAR.
     signal = None
-    if not sideways:
+    if sideways:
+        signal = detect_sideways_breakout_prealert(df, sw_info)
+    else:
         signal = detect_rest_structure_m5(df)
-    if signal is None and (not sideways):
-        signal = detect_ema9_pullback_m5(df)
-    if signal is None:
-        signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag, sideways=sideways)
+        if signal is None:
+            signal = detect_ema9_pullback_m5(df)
+        if signal is None:
+            signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag, sideways=sideways)
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
-
-    if active_flag is not None:
-        flag_label = "Bull Flag" if active_flag[0] == "buy" else "Bear Flag"
-        flag_text = f"🏁 Aktif ({flag_label} {active_flag[2]:.2f}–{active_flag[1]:.2f})"
-    else:
-        flag_text = "Tidak ada"
 
     if sideways:
         sw_text = f"⚠️ SEDANG SIDEWAYS ({sw_reason})"
@@ -2823,27 +2886,7 @@ def main():
     else:
         atr_label = "<b>(Rapat)</b>"
 
-    sent_any = False
-
-    # Kirim notifikasi tersendiri saat Sideways baru terbentuk atau baru tertutup
-    if sw_event_signal:
-        sw_title, sw_detail = sw_event_signal
-        sw_msg = (
-            f"{sw_title}\n"
-            f"{sw_detail}\n\n"
-            f"Pair: <b>{SYMBOL} (M5)</b>\n"
-            f"Close M5: <b>{curr['close']:.2f}</b>\n"
-            f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
-            f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
-            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
-            f"Status Sideways: {sw_text}\n"
-            f"Candle: {candle_range}"
-        )
-        send_telegram(sw_msg)
-        print(f"Notifikasi Sideways terkirim: {sw_title} | Event={sw_info['event']}")
-        sent_any = True
-
-    # Kirim sinyal SAR / Struktur Istirahat jika ada (tetap dikirim meski bersamaan dengan transisi sideways)
+    # Kirim sinyal PRE-ALERT jika ada
     if signal:
         title, _detail, direction, signal_kind = signal
         entry_text = calculate_data_driven_entry(
@@ -2855,44 +2898,45 @@ def main():
             trend_dir=trend_dir,
             active_flag=active_flag,
         )
-        is_sar_signal = "SAR M5" in title
-        dot2_line = (
-            f"Potensi Titik ke-2 SAR: {assess_dot2_sar_potential(df, direction, sideways=sideways)}\n"
-            if is_sar_signal
+        entry_sep = "" if entry_text.startswith("\n") else " "
+        box_low = sw_info["box_low"]
+        box_high = sw_info["box_high"]
+        box_line = (
+            f"Kotak Sideways Terkunci: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
+            if signal_kind == "sideways_breakout_prealert"
             else ""
         )
-        entry_sep = "" if entry_text.startswith("\n") else " "
         msg = (
             f"{title}\n"
-            f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
             f"Titik Entri {direction.upper()}:{entry_sep}{entry_text}\n\n"
-            f"{dot2_line}"
+            f"{box_line}"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
-            f"Struktur Istirahat: {flag_text}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
-        print(f"Sinyal M5 terkirim: {title} | Sideways={sideways} | Tren={trend_dir}")
-        sent_any = True
-
-    if sent_any:
+        print(f"Pre-Alert M5 terkirim: {title} | Kind={signal_kind} | Sideways={sideways} | Tren={trend_dir}")
         return
 
     if TEST_MODE:
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
         strong_3ema_dir = "" if sideways else _strong_3ema_trend_dir(df)
-        if active_flag is not None and (not sideways):
+        if sideways:
+            sw_bo_dir = _eval_sideways_bo_prealert_bar(df, sw_info["box_low"], sw_info["box_high"])
+            if sw_bo_dir:
+                sample_kind = "sideways_breakout_prealert"
+                sample_dir = sw_bo_dir
+            else:
+                sample_kind = "sar_flip"
+                sample_dir = curr_dir
+        elif active_flag is not None:
             sample_kind = "flag_prealert"
             sample_dir = active_flag[0]
-        elif strong_3ema_dir and _is_ema9_bounce_confirm_candle(df, strong_3ema_dir):
-            sample_kind = "ema9_pullback_confirm"
-            sample_dir = strong_3ema_dir
         elif strong_3ema_dir and _is_ema9_pullback_candle(df, strong_3ema_dir):
             sample_kind = "ema9_pullback_prealert"
             sample_dir = strong_3ema_dir
@@ -2902,6 +2946,7 @@ def main():
         else:
             sample_kind = "sar_flip"
             sample_dir = curr_dir
+
         sample_entry = calculate_data_driven_entry(
             df=df,
             signal_direction=sample_dir,
@@ -2911,17 +2956,15 @@ def main():
             trend_dir=trend_dir,
             active_flag=active_flag,
         )
-        sample_dot2 = assess_dot2_sar_potential(df, sample_dir, sideways=sideways)
         fvg_m15_text = _format_nearest_fvg_m15_text(df, sample_dir, atr_val)
         box_low = sw_info["box_low"]
         box_high = sw_info["box_high"]
         sample_sep = "" if sample_entry.startswith("\n") else " "
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (Pullback EMA 9 + SAR + Flag + FVG M15 + Sideways)</b>\n"
+            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (Pre-Alert Only + FVG M15 + Sideways)</b>\n"
             f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
             f"Titik Entri {sample_dir.upper()}:{sample_sep}{sample_entry}\n\n"
-            f"Simulasi Potensi Titik ke-2 ({sample_dir.upper()}): {sample_dot2}\n"
             f"FVG M15 Segar ({sample_dir.upper()}): {fvg_m15_text}\n"
             f"{'Kotak Sideways Terkunci' if sw_info.get('box_locked') else 'Kotak 10 Candle'}: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
@@ -2929,14 +2972,13 @@ def main():
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
-            f"Struktur Istirahat: {flag_text}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
         print("Test mode terkirim.")
     else:
-        print(f"Tidak ada sinyal M5. Sideways={sideways} ({sw_reason}) | Flag={flag_text}")
+        print(f"Tidak ada Pre-Alert M5. Sideways={sideways} ({sw_reason})")
 
 
 if __name__ == "__main__":
