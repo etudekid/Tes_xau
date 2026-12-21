@@ -1728,6 +1728,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             "box_low": float(box["low"].min()) if len(box) else 0.0,
             "box_high": float(box["high"].max()) if len(box) else 0.0,
             "box_locked": False,
+            "sw_bars_count": 0,
         }
 
     # Horizon replay 80 candle (~6,5 jam) agar batas kotak terkunci stabil & identik di setiap run 5 menit
@@ -1846,6 +1847,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             "box_low": box_low,
             "box_high": box_high,
             "box_locked": box_locked,
+            "sw_bars_count": sw_bars_count if in_sideways else 0,
         }
         prev_state = curr_state
         curr_state = state
@@ -1871,6 +1873,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
         "box_low": curr_state["box_low"],
         "box_high": curr_state["box_high"],
         "box_locked": curr_state["box_locked"],
+        "sw_bars_count": curr_state["sw_bars_count"],
     }
 
 
@@ -1917,10 +1920,15 @@ def build_sideways_event_signal(sw_info: dict):
 
 def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_high: float) -> str:
     """
-    Evaluasi apakah candle terakhir pada `sub_df` sudah berada pada jarak siap breakout
-    dari kotak sideways terkunci `(box_low, box_high)` tanpa ketinggalan / terlalu jauh:
-    - Dari dalam kotak: jarak ke batas kotak <= min(2.20, max(0.80, 0.45 * ATR), max(0.60, 0.28 * lebar_kotak))
-      dengan arah momentum menekan batas kotak & tidak ditolak ekor ekstrem.
+    Evaluasi apakah candle terakhir pada `sub_df` sudah berada pada jarak siap breakout (~1 candle lebih awal)
+    dari kotak sideways terkunci `(box_low, box_high)` dengan sistem 2 lapis:
+    - Lapis 1 (dekat batas kotak):
+      jarak <= min(3.20, max(1.20, 0.70 * ATR), max(0.80, 0.34 * lebar_kotak))
+      dengan arah momentum menuju batas kotak & tidak ditolak ekor ekstrem.
+    - Lapis 2 (aba-aba awal ~1 candle lebih cepat sebelum menyentuh batas kotak):
+      jarak <= min(4.80, max(2.20, 1.15 * ATR), max(1.20, 0.40 * lebar_kotak))
+      khusus saat candle dorongan solid (body >= 0.25 * ATR), sudah melewati tengah kotak,
+      menyeberang EMA 9 searah breakout, serta melanjut dari close candle sebelumnya.
     - Baru menembus tipis (menunggu konfirmasi candle ke-2): lewat batas kotak <= max(1.80, 0.55 * ATR).
     Return: "buy" | "sell" | ""
     """
@@ -1941,48 +1949,71 @@ def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_hig
     ema9 = float(curr["ema9"])
 
     box_width = box_high - box_low
-    raw_dist = min(2.20, max(0.80, 0.45 * atr))
-    watch_dist = min(raw_dist, max(0.60, 0.28 * box_width))
+    box_mid = (box_low + box_high) / 2.0
+
+    near_dist = min(3.20, max(1.20, 0.70 * atr), max(0.80, 0.34 * box_width))
+    early_dist = min(4.80, max(2.20, 1.15 * atr), max(1.20, 0.40 * box_width))
     max_over = max(1.80, 0.55 * atr)
 
     candle_range = max(0.01, high_px - low_px)
+    body = abs(close_px - open_px)
     upper_wick = high_px - max(open_px, close_px)
     lower_wick = min(open_px, close_px) - low_px
 
     # Cek potensi breakout NAIK menuju / menembus tipis atap kotak terkunci
     momentum_up = (close_px > open_px) or (close_px > prev1_close and close_px >= ema9)
-    not_overext_up = (close_px - ema9) <= max(4.50, 1.35 * atr)
+    not_overext_up = (close_px - ema9) <= max(4.80, 1.45 * atr)
     dist_top = box_high - close_px
-    approaching_up = (
-        0.0 <= dist_top <= watch_dist
+    near_up = (
+        0.0 <= dist_top <= near_dist
         and momentum_up
         and not_overext_up
-        and ((upper_wick <= 0.45 * candle_range) or (dist_top <= 0.45 * watch_dist))
+        and ((upper_wick <= 0.45 * candle_range) or (dist_top <= 0.45 * near_dist))
+    )
+    early_up = (
+        0.0 <= dist_top <= early_dist
+        and close_px > open_px
+        and body >= (0.25 * atr)
+        and close_px > prev1_close
+        and close_px > ema9
+        and close_px > box_mid
+        and not_overext_up
+        and (upper_wick <= 0.40 * candle_range)
     )
     early_poke_up = (
         0.0 < (close_px - box_high) <= max_over
         and momentum_up
         and not_overext_up
     )
-    if approaching_up or early_poke_up:
+    if near_up or early_up or early_poke_up:
         return "buy"
 
     # Cek potensi breakout TURUN menuju / menembus tipis lantai kotak terkunci
     momentum_down = (close_px < open_px) or (close_px < prev1_close and close_px <= ema9)
-    not_overext_down = (ema9 - close_px) <= max(4.50, 1.35 * atr)
+    not_overext_down = (ema9 - close_px) <= max(4.80, 1.45 * atr)
     dist_bot = close_px - box_low
-    approaching_down = (
-        0.0 <= dist_bot <= watch_dist
+    near_down = (
+        0.0 <= dist_bot <= near_dist
         and momentum_down
         and not_overext_down
-        and ((lower_wick <= 0.45 * candle_range) or (dist_bot <= 0.45 * watch_dist))
+        and ((lower_wick <= 0.45 * candle_range) or (dist_bot <= 0.45 * near_dist))
+    )
+    early_down = (
+        0.0 <= dist_bot <= early_dist
+        and close_px < open_px
+        and body >= (0.25 * atr)
+        and close_px < prev1_close
+        and close_px < ema9
+        and close_px < box_mid
+        and not_overext_down
+        and (lower_wick <= 0.40 * candle_range)
     )
     early_poke_down = (
         0.0 < (box_low - close_px) <= max_over
         and momentum_down
         and not_overext_down
     )
-    if approaching_down or early_poke_down:
+    if near_down or early_down or early_poke_down:
         return "sell"
 
     return ""
@@ -1991,11 +2022,14 @@ def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_hig
 def detect_sideways_breakout_prealert(df: pd.DataFrame, sw_info: dict):
     """
     Kirim Pre-Alert khusus saat pasar sedang SIDEWAYS dan harga sudah mendekati / mulai menekan
-    batas kotak terkunci sehingga trader bisa bersiap sebelum breakout resmi terjadi.
-    Dilengkapi anti-spam agar tidak mengirim ulang berturut-turut di arah yang sama.
+    batas kotak terkunci (~1 candle lebih awal) sehingga trader bisa bersiap sebelum breakout resmi terjadi.
+    - Tidak dikirim bersamaan dengan candle pertama saat `SIDEWAYS M5 AWAL TERBENTUK`.
+    - Dilengkapi anti-spam agar tidak mengirim ulang berturut-turut di arah yang sama.
     Return: (title, detail, direction, signal_kind) | None
     """
     if not sw_info.get("curr_sideways"):
+        return None
+    if sw_info.get("event") == "started":
         return None
 
     box_low = float(sw_info.get("box_low", 0.0))
@@ -2007,8 +2041,9 @@ def detect_sideways_breakout_prealert(df: pd.DataFrame, sw_info: dict):
     if not curr_dir:
         return None
 
-    # Anti-spam: jangan kirim ulang jika candle sebelumnya (saat juga sideways) sudah memicu pre-alert arah sama
-    if sw_info.get("prev_sideways") and len(df) >= 4:
+    # Anti-spam: jangan kirim ulang jika candle sebelumnya (yang bukan candle awal sideways)
+    # sudah memicu pre-alert breakout di arah yang sama
+    if sw_info.get("sw_bars_count", 0) >= 3 and len(df) >= 4:
         prev_dir = _eval_sideways_bo_prealert_bar(df.iloc[:-1], box_low, box_high)
         if prev_dir == curr_dir:
             print(f"Pre-Alert Breakout Sideways {curr_dir.upper()} ditahan: sudah dikirim di candle sebelumnya.")
@@ -2853,8 +2888,11 @@ def main():
     trend_dir, trend_display = determine_market_trend(df)
     active_flag = _check_flag_setup(df)
 
-    # Urutan prioritas sinyal (HANYA PRE-ALERT, tanpa sinyal resmi pindah / breakout resmi):
-    # - Saat SIDEWAYS: tidak kirim pre-alert biasa, HANYA kirim Pre-Alert saat sideways mau breakout.
+    # 1. Notifikasi khusus saat SIDEWAYS AWAL TERBENTUK (hanya event "started", tanpa notif sideways tertutup)
+    sw_start_signal = build_sideways_event_signal(sw_info) if sw_info.get("event") == "started" else None
+
+    # 2. Urutan prioritas sinyal (HANYA PRE-ALERT, tanpa sinyal resmi pindah / breakout resmi):
+    # - Saat SIDEWAYS: tidak kirim pre-alert biasa, HANYA kirim Pre-Alert saat sideways mau breakout (~1 candle lebih awal).
     # - Saat PASAR AKTIF: Pre-Alert Struktur Istirahat -> Pre-Alert Pullback EMA 9 -> Pre-Alert SAR.
     signal = None
     if sideways:
@@ -2885,6 +2923,24 @@ def main():
         atr_label = "<b>(Normal)</b>"
     else:
         atr_label = "<b>(Rapat)</b>"
+
+    # Kirim notifikasi SIDEWAYS AWAL TERBENTUK jika baru masuk fase sideways
+    if sw_start_signal:
+        sw_title, sw_detail = sw_start_signal
+        sw_msg = (
+            f"{sw_title}\n"
+            f"{sw_detail}\n\n"
+            f"Pair: <b>{SYMBOL} (M5)</b>\n"
+            f"Close M5: <b>{curr['close']:.2f}</b>\n"
+            f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
+            f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
+            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
+            f"Status Sideways: {sw_text}\n"
+            f"Candle: {candle_range}"
+        )
+        send_telegram(sw_msg)
+        print(f"Notifikasi Awal Sideways terkirim: {sw_title}")
+        return
 
     # Kirim sinyal PRE-ALERT jika ada
     if signal:
