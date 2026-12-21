@@ -1141,29 +1141,45 @@ def calculate_data_driven_entry(
 
     # 0. Syarat "Tunggu breakout" HANYA keluar saat pasar benar-benar SIDEWAYS
     if sideways:
+        bo_margin_2c = max(0.60, 0.22 * atr)
+        box_label = "kotak terkunci" if sw_info.get("box_locked") else "kotak sideways 10 candle"
+
         if signal_kind == "sar_prealert":
             if signal_direction == "buy":
-                safe_lvl = max(next_sar, max(box_high, high_px) + max(0.50, 0.25 * atr))
+                safe_lvl = max(next_sar, box_high + bo_margin)
                 return (
                     f"Tunggu breakout &gt; <b>{safe_lvl:.2f}</b> "
-                    f"(keluar sideways &amp; flip SAR di {next_sar:.2f})"
+                    f"(keluar {box_label} {box_low:.2f}–{box_high:.2f} &amp; flip SAR di {next_sar:.2f})"
                 )
-            safe_lvl = min(next_sar, min(box_low, low_px) - max(0.50, 0.25 * atr))
+            safe_lvl = min(next_sar, box_low - bo_margin)
             return (
                 f"Tunggu breakout &lt; <b>{safe_lvl:.2f}</b> "
-                f"(keluar sideways &amp; flip SAR di {next_sar:.2f})"
+                f"(keluar {box_label} {box_low:.2f}–{box_high:.2f} &amp; flip SAR di {next_sar:.2f})"
             )
 
         if signal_direction == "buy":
-            bo_lvl = max(box_high + bo_margin, close_px + max(0.50, 0.20 * atr))
+            if close_px > box_high:
+                confirm_lvl = box_high + bo_margin_2c
+                return (
+                    f"Tunggu konfirmasi candle ke-2 tutup &gt; <b>{confirm_lvl:.2f}</b> "
+                    f"(keluar {box_label} {box_low:.2f}–{box_high:.2f})"
+                )
+            bo_lvl = box_high + bo_margin
             return (
                 f"Tunggu breakout &gt; <b>{bo_lvl:.2f}</b> "
-                f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
+                f"(keluar {box_label} {box_low:.2f}–{box_high:.2f})"
             )
-        bo_lvl = min(box_low - bo_margin, close_px - max(0.50, 0.20 * atr))
+
+        if close_px < box_low:
+            confirm_lvl = box_low - bo_margin_2c
+            return (
+                f"Tunggu konfirmasi candle ke-2 tutup &lt; <b>{confirm_lvl:.2f}</b> "
+                f"(keluar {box_label} {box_low:.2f}–{box_high:.2f})"
+            )
+        bo_lvl = box_low - bo_margin
         return (
             f"Tunggu breakout &lt; <b>{bo_lvl:.2f}</b> "
-            f"(keluar kotak sideways 10 candle {box_low:.2f}–{box_high:.2f})"
+            f"(keluar {box_label} {box_low:.2f}–{box_high:.2f})"
         )
 
     # Pasar AKTIF: cek tren sangat curam & magnet lebih kuat di belakang EMA 9
@@ -1561,9 +1577,18 @@ def is_sideways_m5(df: pd.DataFrame):
     return False, ""
 
 
-def _is_clean_breakout_from_sideways(df: pd.DataFrame):
+def _is_clean_breakout_from_sideways(
+    df: pd.DataFrame,
+    locked_box: tuple[float, float] | None = None,
+):
     """
-    Cek apakah candle terakhir melakukan breakout solid keluar dari kotak 10 candle sebelumnya (50 menit).
+    Cek apakah candle terakhir melakukan breakout valid keluar dari kotak sideways:
+    - Jika `locked_box` tersedia (fase sideways sedang aktif), acuan breakout DIKUNCI pada
+      batas kotak awal `(box_low, box_high)` agar tidak ikut melar mengikuti candle baru.
+    - Dua jalur konfirmasi breakout valid:
+      1. 1 candle solid (body >= 55% rentang) tutup melewati batas kotak + margin `max(0.80, 0.30 * ATR)`.
+      2. 2 candle berturut-turut sama-sama tutup di luar batas kotak terkunci dengan candle ke-2
+         melewati margin `max(0.60, 0.22 * ATR)` dan tetap bertahan/melanjut searah breakout.
     Return: (is_bo, reason, direction, broken_level, box_low, box_high)
     """
     win = SIDEWAYS_WINDOW
@@ -1571,46 +1596,92 @@ def _is_clean_breakout_from_sideways(df: pd.DataFrame):
         return False, "", "", 0.0, 0.0, 0.0
 
     curr = df.iloc[-1]
-    prev_box = df.iloc[-(win + 1):-1]
+    prev1 = df.iloc[-2]
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
 
-    box_high = float(prev_box["high"].max())
-    box_low = float(prev_box["low"].min())
+    if locked_box is not None:
+        box_low, box_high = float(locked_box[0]), float(locked_box[1])
+        box_tag = "kotak sideways terkunci"
+    else:
+        prev_box = df.iloc[-(win + 1):-1]
+        box_high = float(prev_box["high"].max())
+        box_low = float(prev_box["low"].min())
+        box_tag = "sideways 10 candle"
+
+    curr_open = float(curr["open"])
+    curr_close = float(curr["close"])
+    prev1_close = float(prev1["close"])
 
     candle_range = float(curr["high"] - curr["low"])
-    body = abs(float(curr["close"] - curr["open"]))
+    body = abs(curr_close - curr_open)
     body_ratio = (body / candle_range) if candle_range > 0 else 0.0
-    if body_ratio < 0.55:
-        return False, "", "", 0.0, box_low, box_high
 
-    margin = max(0.80, 0.30 * atr)
+    margin_1c = max(0.80, 0.30 * atr)
+    margin_2c = max(0.60, 0.22 * atr)
 
-    if curr["close"] > curr["open"] and float(curr["close"]) >= (box_high + margin):
-        return (
-            True,
-            f"Breakout NAIK tembus high sideways 10 candle ({box_high:.2f})",
-            "buy",
-            box_high,
-            box_low,
-            box_high,
-        )
-    if curr["close"] < curr["open"] and float(curr["close"]) <= (box_low - margin):
-        return (
-            True,
-            f"Breakout TURUN tembus low sideways 10 candle ({box_low:.2f})",
-            "sell",
-            box_low,
-            box_low,
-            box_high,
-        )
+    # Jalur 1: 1 candle solid tutup tegas di luar kotak
+    if body_ratio >= 0.55:
+        if curr_close > curr_open and curr_close >= (box_high + margin_1c):
+            return (
+                True,
+                f"Breakout NAIK solid tembus {box_tag} ({box_high:.2f})",
+                "buy",
+                box_high,
+                box_low,
+                box_high,
+            )
+        if curr_close < curr_open and curr_close <= (box_low - margin_1c):
+            return (
+                True,
+                f"Breakout TURUN solid tembus {box_tag} ({box_low:.2f})",
+                "sell",
+                box_low,
+                box_low,
+                box_high,
+            )
+
+    # Jalur 2: 2 candle berturut-turut tutup di luar kotak terkunci (menangkap breakout merangkak / berekor)
+    if locked_box is not None:
+        if (
+            prev1_close > box_high
+            and curr_close >= (box_high + margin_2c)
+            and (curr_close >= curr_open or curr_close >= prev1_close)
+        ):
+            return (
+                True,
+                f"Breakout NAIK (2 candle tutup di atas {box_tag} {box_high:.2f})",
+                "buy",
+                box_high,
+                box_low,
+                box_high,
+            )
+
+        if (
+            prev1_close < box_low
+            and curr_close <= (box_low - margin_2c)
+            and (curr_close <= curr_open or curr_close <= prev1_close)
+        ):
+            return (
+                True,
+                f"Breakout TURUN (2 candle tutup di bawah {box_tag} {box_low:.2f})",
+                "sell",
+                box_low,
+                box_low,
+                box_high,
+            )
 
     return False, "", "", 0.0, box_low, box_high
 
 
 def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
     """
-    Evaluasi status sideways saat ini & transisi terhadap candle sebelumnya secara deterministik
-    (dilengkapi pengaman anti-kedip pasca breakout & keluar alami 2 candle).
+    Evaluasi status sideways saat ini & transisi terhadap candle sebelumnya secara deterministik:
+    - Begitu fase SIDEWAYS mulai terbentuk, batas kotak 10 candle awal DIKUNCI (`locked_box_low`, `locked_box_high`)
+      sehingga tidak ikut bergeser naik/turun saat harga mulai mencoba menembus.
+    - Jika sideways berlangsung sangat lama (>= 18 candle / 1,5 jam) dan harga masih berada di dalam
+      kotak tanpa pernah breakout, batas kotak disegarkan ulang agar tetap relevan.
+    - Dilengkapi konfirmasi breakout 1 candle solid / 2 candle tutup di luar kotak terkunci,
+      pengaman anti-kedip pasca breakout, serta keluar alami 2 candle bersih.
     """
     win = SIDEWAYS_WINDOW
     n = len(df)
@@ -1626,12 +1697,18 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             "event": "",  # "started" | "ended_breakout" | "ended_natural" | ""
             "box_low": float(box["low"].min()) if len(box) else 0.0,
             "box_high": float(box["high"].max()) if len(box) else 0.0,
+            "box_locked": False,
         }
 
-    start_i = max(35, n - 30)
+    # Horizon replay 80 candle (~6,5 jam) agar batas kotak terkunci stabil & identik di setiap run 5 menit
+    start_i = max(35, n - 80)
     in_sideways = False
     last_sw_reason = ""
     clear_streak = 0
+
+    # Batas kotak terkunci selama fase sideways aktif
+    locked_box: tuple[float, float] | None = None
+    sw_bars_count = 0
 
     # Pengaman pasca-breakout agar sisa candle lama tidak langsung membalikkan status ke SIDEWAYS
     bo_dir = ""
@@ -1645,8 +1722,9 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
         sub_df = df.iloc[: i + 1]
         curr_bar = sub_df.iloc[-1]
         raw_sw, raw_reason = is_sideways_m5(sub_df)
-        is_bo, bo_reason, curr_bo_dir, curr_bo_level, prev_box_low, prev_box_high = (
-            _is_clean_breakout_from_sideways(sub_df)
+        active_locked = locked_box if in_sideways else None
+        is_bo, bo_reason, curr_bo_dir, curr_bo_level, bo_box_low, bo_box_high = (
+            _is_clean_breakout_from_sideways(sub_df, locked_box=active_locked)
         )
 
         # Update status breakout carry-over (maksimal 5 candle / 25 menit selama harga bertahan di luar kotak)
@@ -1663,11 +1741,14 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
 
         breakout_note = ""
         breakout_dir = ""
+        recent_box = sub_df.iloc[-win:]
 
         if is_bo and (in_sideways or raw_sw):
-            # Keluar instan dari sideways melalui candle breakout solid
+            # Keluar instan dari sideways melalui breakout 1 candle solid atau 2 candle tutup di luar kotak terkunci
             in_sideways = False
             clear_streak = 0
+            locked_box = None
+            sw_bars_count = 0
             breakout_note = bo_reason
             breakout_dir = curr_bo_dir
             bo_dir = curr_bo_dir
@@ -1677,26 +1758,54 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             # Harga masih bertahan di luar kotak pasca breakout -> jangan kembali ke sideways dulu
             in_sideways = False
             clear_streak = 0
+            locked_box = None
+            sw_bars_count = 0
         else:
             if not in_sideways:
                 if raw_sw:
                     in_sideways = True
                     last_sw_reason = raw_reason
                     clear_streak = 0
+                    locked_box = (
+                        float(recent_box["low"].min()),
+                        float(recent_box["high"].max()),
+                    )
+                    sw_bars_count = 1
             else:
                 if raw_sw:
                     last_sw_reason = raw_reason
                     clear_streak = 0
+                    sw_bars_count += 1
                 else:
                     # Keluar alami tanpa candle breakout butuh 2 candle berturut-turut bersih (anti-kedip)
                     clear_streak += 1
+                    sw_bars_count += 1
                     if clear_streak >= 2:
                         in_sideways = False
                         clear_streak = 0
+                        locked_box = None
+                        sw_bars_count = 0
 
-        recent_box = sub_df.iloc[-win:]
-        box_low = prev_box_low if breakout_note else float(recent_box["low"].min())
-        box_high = prev_box_high if breakout_note else float(recent_box["high"].max())
+                # Segarkan kotak hanya jika sideways berlangsung lama (>= 18 candle) & harga masih di dalam kotak
+                if in_sideways and locked_box is not None and sw_bars_count >= 18:
+                    curr_c = float(curr_bar["close"])
+                    if locked_box[0] <= curr_c <= locked_box[1]:
+                        locked_box = (
+                            float(recent_box["low"].min()),
+                            float(recent_box["high"].max()),
+                        )
+                        sw_bars_count = 1
+
+        if breakout_note:
+            box_low, box_high = bo_box_low, bo_box_high
+            box_locked = False
+        elif in_sideways and locked_box is not None:
+            box_low, box_high = locked_box[0], locked_box[1]
+            box_locked = True
+        else:
+            box_low = float(recent_box["low"].min())
+            box_high = float(recent_box["high"].max())
+            box_locked = False
 
         state = {
             "sideways": in_sideways,
@@ -1706,6 +1815,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             "breakout_dir": breakout_dir,
             "box_low": box_low,
             "box_high": box_high,
+            "box_locked": box_locked,
         }
         prev_state = curr_state
         curr_state = state
@@ -1730,6 +1840,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
         "event": event,
         "box_low": curr_state["box_low"],
         "box_high": curr_state["box_high"],
+        "box_locked": curr_state["box_locked"],
     }
 
 
@@ -1747,8 +1858,8 @@ def build_sideways_event_signal(sw_info: dict):
         title = "⚠️ <b>SIDEWAYS M5 AWAL TERBENTUK</b>"
         detail = (
             f"Pasar M5 mulai masuk fase sideways ({sw_info['sw_reason']}).\n"
-            f"Area Kotak (10 candle): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
-            f"Aksi: Tahan entri dulu & pantau breakout solid keluar dari area kotak."
+            f"Area Kotak Terkunci (10 candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+            f"Aksi: Tahan entri dulu & pantau breakout (1 candle solid / 2 candle tutup di luar kotak terkunci)."
         )
         return title, detail
 
@@ -1758,7 +1869,7 @@ def build_sideways_event_signal(sw_info: dict):
         title = f"{icon} <b>SIDEWAYS M5 TERTUTUP — BREAKOUT {dir_label}</b>"
         detail = (
             f"Fase sideways resmi selesai! {sw_info['breakout_note']}.\n"
-            f"Kotak 10 candle yang dijebol: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+            f"Kotak terkunci yang dijebol: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
             f"Aksi: Pasar kembali aktif — fokus pantau konfirmasi SAR searah breakout."
         )
         return title, detail
@@ -2812,7 +2923,7 @@ def main():
             f"Titik Entri {sample_dir.upper()}:{sample_sep}{sample_entry}\n\n"
             f"Simulasi Potensi Titik ke-2 ({sample_dir.upper()}): {sample_dot2}\n"
             f"FVG M15 Segar ({sample_dir.upper()}): {fvg_m15_text}\n"
-            f"Kotak 10 Candle: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
+            f"{'Kotak Sideways Terkunci' if sw_info.get('box_locked') else 'Kotak 10 Candle'}: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
