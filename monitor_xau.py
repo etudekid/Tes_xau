@@ -1,3 +1,4 @@
+# monitor_xau.py — Bot Pantau XAU/USD M5 (Pre-Alert + Sideways Breakout 2 Lapis)
 import json
 import os
 import random
@@ -1923,11 +1924,12 @@ def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_hig
     Evaluasi apakah candle terakhir pada `sub_df` sudah berada pada jarak siap breakout (~1 candle lebih awal)
     dari kotak sideways terkunci `(box_low, box_high)` dengan sistem 2 lapis:
     - Lapis 1 (dekat batas kotak):
-      jarak <= min(3.20, max(1.20, 0.70 * ATR), max(0.80, 0.34 * lebar_kotak))
+      jarak <= min(3.50, max(1.50, 0.85 * ATR), max(0.80, 0.38 * lebar_kotak))
       dengan arah momentum menuju batas kotak & tidak ditolak ekor ekstrem.
     - Lapis 2 (aba-aba awal ~1 candle lebih cepat sebelum menyentuh batas kotak):
       jarak <= min(4.80, max(2.20, 1.15 * ATR), max(1.20, 0.40 * lebar_kotak))
-      khusus saat candle dorongan solid (body >= 0.25 * ATR), sudah melewati tengah kotak,
+      saat muncul candle dorongan solid (body >= 0.25 * ATR) ATAU candle penolakan/rejection
+      (ekor lawan >= 35% rentang & tutup di separuh arah breakout), sudah melewati tengah kotak,
       menyeberang EMA 9 searah breakout, serta melanjut dari close candle sebelumnya.
     - Baru menembus tipis (menunggu konfirmasi candle ke-2): lewat batas kotak <= max(1.80, 0.55 * ATR).
     Return: "buy" | "sell" | ""
@@ -1951,7 +1953,7 @@ def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_hig
     box_width = box_high - box_low
     box_mid = (box_low + box_high) / 2.0
 
-    near_dist = min(3.20, max(1.20, 0.70 * atr), max(0.80, 0.34 * box_width))
+    near_dist = min(3.50, max(1.50, 0.85 * atr), max(0.80, 0.38 * box_width))
     early_dist = min(4.80, max(2.20, 1.15 * atr), max(1.20, 0.40 * box_width))
     max_over = max(1.80, 0.55 * atr)
 
@@ -1970,10 +1972,15 @@ def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_hig
         and not_overext_up
         and ((upper_wick <= 0.45 * candle_range) or (dist_top <= 0.45 * near_dist))
     )
+    reject_up = (
+        (lower_wick >= 0.35 * candle_range)
+        and (close_px >= (high_px - 0.50 * candle_range))
+        and (candle_range >= 0.25 * atr)
+    )
     early_up = (
         0.0 <= dist_top <= early_dist
         and close_px > open_px
-        and body >= (0.25 * atr)
+        and (body >= (0.25 * atr) or reject_up)
         and close_px > prev1_close
         and close_px > ema9
         and close_px > box_mid
@@ -1998,10 +2005,15 @@ def _eval_sideways_bo_prealert_bar(sub_df: pd.DataFrame, box_low: float, box_hig
         and not_overext_down
         and ((lower_wick <= 0.45 * candle_range) or (dist_bot <= 0.45 * near_dist))
     )
+    reject_down = (
+        (upper_wick >= 0.35 * candle_range)
+        and (close_px <= (low_px + 0.50 * candle_range))
+        and (candle_range >= 0.25 * atr)
+    )
     early_down = (
         0.0 <= dist_bot <= early_dist
         and close_px < open_px
-        and body >= (0.25 * atr)
+        and (body >= (0.25 * atr) or reject_down)
         and close_px < prev1_close
         and close_px < ema9
         and close_px < box_mid
