@@ -2079,18 +2079,22 @@ def detect_sideways_breakout_prealert(df: pd.DataFrame, sw_info: dict):
 # ==================== DETEKSI STRUKTUR ISTIRAHAT (BULL/BEAR FLAG M5) ====================
 
 def _check_flag_setup(sub_df: pd.DataFrame):
-    """Cek apakah 4 candle terakhir membentuk kotak istirahat rapat di puncak/dasar tren kuat."""
+    """
+    Cek apakah 3 candle terakhir membentuk kotak istirahat rapat di puncak/dasar tren kuat
+    sebelum breakout terjadi (menolak candle terakhir yang sudah terlanjur breakout/melar).
+    """
     if len(sub_df) < 25:
         return None
 
     curr = sub_df.iloc[-1]
     atr = curr["atr"]
     adx = curr["adx"]
-    if pd.isna(atr) or atr == 0 or adx < 20.0:
+    if pd.isna(atr) or atr == 0 or adx < 18.0:
         return None
 
-    base = sub_df.iloc[-4:]
-    imp = sub_df.iloc[-14:-3]
+    base = sub_df.iloc[-3:]
+    prev_3 = sub_df.iloc[-4:-1]
+    imp = sub_df.iloc[-13:-2]
     base_high = float(base["high"].max())
     base_low = float(base["low"].min())
     base_range = base_high - base_low
@@ -2109,7 +2113,7 @@ def _check_flag_setup(sub_df: pd.DataFrame):
         and curr["ema9"] > sub_df["ema9"].iloc[-5]
         and curr["ema21"] > sub_df["ema21"].iloc[-6]
         and (curr["ema9"] - curr["ema21"]) >= max(1.5, 0.45 * atr)
-        and (curr["ema21"] - curr["ema50"]) >= max(2.0, 0.65 * atr)
+        and (curr["ema21"] - curr["ema50"]) >= max(1.5, 0.45 * atr)
     )
     if bull_trend:
         imp_move = base_high - float(imp["low"].min())
@@ -2118,15 +2122,20 @@ def _check_flag_setup(sub_df: pd.DataFrame):
             bool((base["low"] > base["ema21"]).all())
             and bool((base["close"] >= (base["ema9"] - 0.35 * atr)).all())
         )
+        not_already_broken_up = (
+            float(curr["close"]) <= float(prev_3["high"].max())
+            and (float(curr["close"]) - float(curr["open"])) < (0.70 * atr)
+        )
         ema9_caught_up = (
             (base_low - curr["ema9"]) <= max(2.5, 0.95 * atr)
-            and (curr["close"] - curr["ema9"]) <= max(6.5, 1.9 * atr)
+            and (curr["close"] - curr["ema9"]) <= max(4.5, 1.10 * atr)
         )
         if (
             imp_move >= max(8.0, 2.5 * atr)
             and base_range <= (0.48 * imp_move)
             and has_pause_candle
             and holds_high
+            and not_already_broken_up
             and ema9_caught_up
         ):
             return ("buy", base_high, base_low, base_range)
@@ -2138,7 +2147,7 @@ def _check_flag_setup(sub_df: pd.DataFrame):
         and curr["ema9"] < sub_df["ema9"].iloc[-5]
         and curr["ema21"] < sub_df["ema21"].iloc[-6]
         and (curr["ema21"] - curr["ema9"]) >= max(1.5, 0.45 * atr)
-        and (curr["ema50"] - curr["ema21"]) >= max(2.0, 0.65 * atr)
+        and (curr["ema50"] - curr["ema21"]) >= max(1.5, 0.45 * atr)
     )
     if bear_trend:
         imp_move = float(imp["high"].max()) - base_low
@@ -2147,15 +2156,20 @@ def _check_flag_setup(sub_df: pd.DataFrame):
             bool((base["high"] < base["ema21"]).all())
             and bool((base["close"] <= (base["ema9"] + 0.35 * atr)).all())
         )
+        not_already_broken_down = (
+            float(curr["close"]) >= float(prev_3["low"].min())
+            and (float(curr["open"]) - float(curr["close"])) < (0.70 * atr)
+        )
         ema9_caught_up = (
             (curr["ema9"] - base_high) <= max(2.5, 0.95 * atr)
-            and (curr["ema9"] - curr["close"]) <= max(6.5, 1.9 * atr)
+            and (curr["ema9"] - curr["close"]) <= max(4.5, 1.10 * atr)
         )
         if (
             imp_move >= max(8.0, 2.5 * atr)
             and base_range <= (0.48 * imp_move)
             and has_pause_candle
             and holds_low
+            and not_already_broken_down
             and ema9_caught_up
         ):
             return ("sell", base_high, base_low, base_range)
