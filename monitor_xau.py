@@ -1,4 +1,4 @@
-# monitor_xau.py — Bot Pantau XAU/USD M5 (Pre-Alert + Sideways Breakout 2 Lapis)
+# monitor_xau.py — Bot Pantau XAU/USD M5 (Fokus SAR 1–2 + Sideways Lebar/Sempit + Pullback EMA 9 & Flag)
 import json
 import os
 import random
@@ -1120,7 +1120,7 @@ def calculate_data_driven_entry(
         Jika tidak ada magnet lebih kuat, tampilkan 1 area saja.
     - Syarat "Tunggu breakout" hanya dipakai ketika pasar benar-benar berstatus SIDEWAYS.
 
-    signal_kind: "sar_flip" | "sar_prealert" | "flag_prealert" | "flag_breakout" | "ema9_pullback_prealert" | "ema9_pullback_confirm"
+    signal_kind: "sar_flip" | "sar_flip_dot1" | "sar_prealert" | "flag_prealert" | "flag_breakout" | "ema9_pullback_prealert" | "ema9_pullback_confirm"
     """
     curr = df.iloc[-1]
     atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
@@ -1134,14 +1134,21 @@ def calculate_data_driven_entry(
     psar = float(curr["psar"])
 
     sideways = bool(sw_info["curr_sideways"])
+    sideways_wide = bool(sideways and sw_info.get("is_wide", False))
     box_low = float(sw_info["box_low"])
     box_high = float(sw_info["box_high"])
     bo_margin = max(0.80, 0.30 * atr)
     aligned_trend = (signal_direction == trend_dir)
     wall_note = ""
+    if sideways_wide and signal_kind in ("sar_prealert", "sar_flip", "sar_flip_dot1"):
+        wall_note = (
+            f" | sideways lebar — waspada atap {box_high:.2f}"
+            if signal_direction == "buy"
+            else f" | sideways lebar — waspada lantai {box_low:.2f}"
+        )
 
-    # 0. Syarat "Tunggu breakout" / Pre-Alert Breakout HANYA keluar saat pasar benar-benar SIDEWAYS
-    if sideways:
+    # 0. Syarat "Tunggu breakout" HANYA keluar saat SIDEWAYS SEMPIT (sideways lebar tetap beri zona entri SAR)
+    if sideways and not (sideways_wide and signal_kind in ("sar_prealert", "sar_flip", "sar_flip_dot1")):
         bo_margin_2c = max(0.60, 0.22 * atr)
         box_label = "kotak terkunci" if sw_info.get("box_locked") else "kotak sideways 10 candle"
 
@@ -1427,7 +1434,7 @@ def calculate_data_driven_entry(
         )
         return _format_entry_output(
             _format_price_zone(z_lo, z_hi),
-            f"{base_note}",
+            f"{base_note}{wall_note}",
             magnet,
         )
 
@@ -1730,6 +1737,9 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             "box_high": float(box["high"].max()) if len(box) else 0.0,
             "box_locked": False,
             "sw_bars_count": 0,
+            "is_wide": False,
+            "prev_is_wide": False,
+            "wide_threshold": 10.0,
         }
 
     # Horizon replay 80 candle (~6,5 jam) agar batas kotak terkunci stabil & identik di setiap run 5 menit
@@ -1863,6 +1873,14 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
     elif prev_sw and (not curr_sw):
         event = "ended_breakout" if curr_state["breakout_note"] else "ended_natural"
 
+    curr_atr = float(df["atr"].iloc[-1]) if (not pd.isna(df["atr"].iloc[-1]) and df["atr"].iloc[-1] > 0) else 0.0
+    prev_atr = float(df["atr"].iloc[-2]) if (n >= 2 and not pd.isna(df["atr"].iloc[-2]) and df["atr"].iloc[-2] > 0) else curr_atr
+    wide_threshold = max(10.0, 2.50 * curr_atr) if curr_atr > 0 else 10.0
+    curr_is_wide = bool(curr_sw and is_wide_sideways(curr_state["box_low"], curr_state["box_high"], curr_atr))
+    prev_box_low = prev_state["box_low"] if prev_state is not None else curr_state["box_low"]
+    prev_box_high = prev_state["box_high"] if prev_state is not None else curr_state["box_high"]
+    prev_is_wide = bool(prev_sw and is_wide_sideways(prev_box_low, prev_box_high, prev_atr))
+
     return {
         "curr_sideways": curr_sw,
         "prev_sideways": prev_sw,
@@ -1875,11 +1893,25 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
         "box_high": curr_state["box_high"],
         "box_locked": curr_state["box_locked"],
         "sw_bars_count": curr_state["sw_bars_count"],
+        "is_wide": curr_is_wide,
+        "prev_is_wide": prev_is_wide,
+        "wide_threshold": wide_threshold,
     }
 
 
+def is_wide_sideways(box_low: float, box_high: float, atr: float) -> bool:
+    """
+    Bedakan Sideways Lebar vs Sideways Sempit:
+    - Sideways Lebar  : lebar kotak terkunci >= max(10.0, 2.50 * ATR) -> ada ruang untuk flip SAR cepat.
+    - Sideways Sempit : lebar kotak terkunci <  max(10.0, 2.50 * ATR) -> pasar mati, bot hening total.
+    """
+    if box_high <= box_low or atr <= 0:
+        return False
+    return (box_high - box_low) >= max(10.0, 2.50 * atr)
+
+
 def build_sideways_event_signal(sw_info: dict):
-    """Buat notifikasi khusus saat sideways baru terbentuk atau resmi selesai/tertutup."""
+    """Buat notifikasi khusus saat sideways baru terbentuk (Sempit/Lebar) atau resmi selesai/tertutup."""
     event = sw_info["event"]
     if not event:
         return None
@@ -1889,12 +1921,20 @@ def build_sideways_event_signal(sw_info: dict):
     box_width = max(0.0, box_high - box_low)
 
     if event == "started":
-        title = "⚠️ <b>SIDEWAYS M5 AWAL TERBENTUK</b>"
-        detail = (
-            f"Pasar M5 mulai masuk fase sideways ({sw_info['sw_reason']}).\n"
-            f"Area Kotak Terkunci (10 candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
-            f"Aksi: Tahan entri dulu & pantau breakout (1 candle solid / 2 candle tutup di luar kotak terkunci)."
-        )
+        if sw_info.get("is_wide"):
+            title = "⚠️ <b>SIDEWAYS M5 AWAL TERBENTUK (Lebar)</b>"
+            detail = (
+                f"Pasar M5 mulai masuk fase sideways lebar ({sw_info['sw_reason']}).\n"
+                f"Area Kotak Terkunci (10 candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+                f"Aksi: Ruang gerak cukup lebar — bot tetap kirim Pre-Alert SAR / Titik SAR ke-1 selama jarak ke dinding kotak masih aman (Pullback EMA 9 &amp; Flag ditahan)."
+            )
+        else:
+            title = "⚠️ <b>SIDEWAYS M5 AWAL TERBENTUK (Sempit)</b>"
+            detail = (
+                f"Pasar M5 mulai masuk fase sideways sempit ({sw_info['sw_reason']}).\n"
+                f"Area Kotak Terkunci (10 candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+                f"Aksi: Kotak sempit — bot hening total sampai sideways berakhir / breakout."
+            )
         return title, detail
 
     if event == "ended_breakout":
@@ -2470,141 +2510,284 @@ def _is_weak_counter_trend_sar(df: pd.DataFrame, sar_dir: str, sideways: bool) -
     return not touched_ema21
 
 
-def detect_sar_m5_signal(df: pd.DataFrame, next_sar: float, active_flag=None, sideways: bool = False):
+def _has_wide_box_room(
+    close_px: float,
+    direction: str,
+    atr: float,
+    box_low: float,
+    box_high: float,
+    min_pts: float,
+    min_atr_mult: float,
+) -> bool:
     """
-    Deteksi PRE-ALERT SAR AKAN BERUBAH (2 lapis) saat pasar aktif (tidak sideways):
-    - Lapis 1 (dekat): jarak <= 0.75 * ATR (batas 1.5 - 4.5 poin)
-    - Lapis 2 (aba-aba awal): jarak <= 1.40 * ATR (batas 3.5 - 6.0 poin)
-      jika warna candle searah calon flip & Close sudah menyeberang EMA 9
-    Aturan:
-    - Tidak mengirim sinyal SAR resmi berpindah (hanya Pre-Alert).
-    - Tidak mengirim Pre-Alert SAR saat pasar sedang SIDEWAYS.
-    - Tahan Pre-Alert SAR lawan tren yang lemah saat 3 EMA masih kuat & belum sentuh EMA 21.
-    - Tahan duplikasi Pre-Alert SAR tepat setelah pantulan EMA 9 searah.
-    Return: (title, detail, direction, signal_kind)
+    Di fase Sideways Lebar, pastikan masih ada ruang gerak yang aman ke dinding kotak berlawanan
+    agar tidak memberi sinyal BUY tepat di bawah atap kotak atau SELL tepat di atas lantai kotak.
     """
-    if sideways:
+    if box_high <= box_low or atr <= 0:
+        return True
+    req_room = max(min_pts, min_atr_mult * atr)
+    if direction == "buy":
+        return (box_high - close_px) >= req_room
+    return (close_px - box_low) >= req_room
+
+
+def _eval_sar_prealert_bar(
+    sub_df: pd.DataFrame,
+    next_sar_val: float,
+    target_dir: str,
+    active_flag=None,
+    sideways: bool = False,
+    sideways_wide: bool = False,
+    box_low: float = 0.0,
+    box_high: float = 0.0,
+    verbose: bool = False,
+) -> bool:
+    """
+    Evaluasi apakah candle terakhir pada `sub_df` memenuhi syarat PRE-ALERT SAR AKAN BERUBAH
+    searah `target_dir` ("buy" | "sell"):
+    - Lapis 1 (dekat / sudah menyentuh proyeksi flip): dist_to_flip <= min(4.8, max(1.8, 0.85 * ATR))
+    - Lapis 2 (aba-aba awal): dist_to_flip <= min(6.5, max(3.5, 1.45 * ATR)),
+      warna candle searah calon flip, Close sudah menyeberang EMA 9, dan body >= 0.20 * ATR.
+    - Wajib mendekat ke titik flip & tidak ditolak ekor berlawanan ekstrem (> 50% rentang).
+    - Di Sideways Lebar: wajib masih ada sisa ruang >= max(3.5, 0.90 * ATR) ke dinding kotak lawan.
+    """
+    if len(sub_df) < 4:
+        return False
+    if sideways and (not sideways_wide):
+        return False
+
+    curr = sub_df.iloc[-1]
+    prev1 = sub_df.iloc[-2]
+    atr = float(curr["atr"]) if not pd.isna(curr["atr"]) else 0.0
+    if atr <= 0 or pd.isna(next_sar_val):
+        return False
+
+    curr_bull = bool(curr["psar_bull"])
+    if target_dir == "buy" and curr_bull:
+        return False
+    if target_dir == "sell" and (not curr_bull):
+        return False
+
+    # Filter pengaman di pasar aktif (Pullback EMA 9 & Flag tetap dihormati)
+    if not sideways:
+        opp_dir = "sell" if target_dir == "buy" else "buy"
+        if active_flag is not None and active_flag[0] == opp_dir:
+            if verbose:
+                print(f"Pre-Alert SAR {target_dir.upper()} ditahan: struktur Flag {opp_dir.upper()} masih aktif.")
+            return False
+        if _is_weak_counter_trend_sar(sub_df, target_dir, sideways=False):
+            if verbose:
+                print(f"Pre-Alert SAR {target_dir.upper()} ditahan: lawan tren 3 EMA kuat & belum menyentuh EMA 21.")
+            return False
+        if _had_recent_ema9_bounce_without_ema21_touch(sub_df, target_dir, lookback=3):
+            if verbose:
+                print(f"Pre-Alert SAR {target_dir.upper()} ditahan: pantulan EMA 9 {target_dir.upper()} sudah berjalan.")
+            return False
+    else:
+        # Sideways Lebar: pastikan tidak mepet atap (BUY) atau mepet lantai (SELL)
+        if not _has_wide_box_room(
+            float(curr["close"]), target_dir, atr, box_low, box_high, min_pts=3.5, min_atr_mult=0.90
+        ):
+            if verbose:
+                print(f"Pre-Alert SAR {target_dir.upper()} ditahan: terlalu dekat batas kotak sideways lebar.")
+            return False
+
+    open_px = float(curr["open"])
+    high_px = float(curr["high"])
+    low_px = float(curr["low"])
+    close_px = float(curr["close"])
+    ema9 = float(curr["ema9"])
+    candle_range = max(0.01, high_px - low_px)
+    body = abs(close_px - open_px)
+
+    near_limit = min(4.8, max(1.8, 0.85 * atr))
+    early_limit = min(6.5, max(3.5, 1.45 * atr))
+
+    if target_dir == "buy":
+        dist_to_flip = float(next_sar_val) - close_px
+        prev_dist = float(curr["psar"]) - float(prev1["close"])
+        upper_wick = high_px - max(open_px, close_px)
+        wick_ok = upper_wick <= (0.50 * candle_range)
+        approaching = (
+            (close_px >= open_px)
+            or (high_px >= float(prev1["high"]))
+            or (dist_to_flip < prev_dist)
+        )
+        near_hit = dist_to_flip <= near_limit
+        early_hit = (
+            (dist_to_flip <= early_limit)
+            and (close_px > open_px)
+            and (close_px > ema9)
+            and (body >= (0.20 * atr))
+        )
+        return bool((near_hit or early_hit) and approaching and wick_ok)
+
+    # target_dir == "sell"
+    dist_to_flip = close_px - float(next_sar_val)
+    prev_dist = float(prev1["close"]) - float(curr["psar"])
+    lower_wick = min(open_px, close_px) - low_px
+    wick_ok = lower_wick <= (0.50 * candle_range)
+    approaching = (
+        (close_px <= open_px)
+        or (low_px <= float(prev1["low"]))
+        or (dist_to_flip < prev_dist)
+    )
+    near_hit = dist_to_flip <= near_limit
+    early_hit = (
+        (dist_to_flip <= early_limit)
+        and (close_px < open_px)
+        and (close_px < ema9)
+        and (body >= (0.20 * atr))
+    )
+    return bool((near_hit or early_hit) and approaching and wick_ok)
+
+
+def detect_sar_m5_signal(
+    df: pd.DataFrame,
+    next_sar: float,
+    active_flag=None,
+    sideways: bool = False,
+    sideways_wide: bool = False,
+    box_low: float = 0.0,
+    box_high: float = 0.0,
+    prev_sideways: bool = False,
+    prev_sideways_wide: bool = False,
+):
+    """
+    Fokus utama Flip SAR (untuk siap entri di awal SAR Titik 1 atau Titik 2):
+    1. PRE-ALERT SAR (2 lapis) sebelum SAR pindah, aktif di Pasar Aktif DAN Sideways Lebar
+       (dengan pengaman sisa ruang ke dinding kotak di Sideways Lebar).
+    2. PENGAMAN ANTI-TERLAMBAT (SAR TITIK KE-1):
+       - Jika 1–2 candle sebelumnya SUDAH mengirim Pre-Alert SAR searah -> HENING (tidak dobel).
+       - Jika SAR langsung melompat pindah dalam 1 candle kencang tanpa sempat Pre-Alert sebelumnya
+         -> kirim `SAR M5 TITIK KE-1: PINDAH KE BUY/SELL (Siap SAR 1–2)` agar langsung siap
+         entri di akhir Titik 1 / awal Titik 2.
+    3. Di Sideways Sempit -> hening total.
+    Return: (title, detail, direction, signal_kind) | None
+    """
+    if sideways and (not sideways_wide):
+        return None
+    if len(df) < 5:
         return None
 
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
-    prev2 = df.iloc[-3]
-
     atr = float(curr["atr"]) if not pd.isna(curr["atr"]) else 0.0
     if atr <= 0:
         return None
 
-    prev1_atr = float(prev1["atr"]) if (not pd.isna(prev1["atr"]) and prev1["atr"] > 0) else atr
     curr_bull = bool(curr["psar_bull"])
     prev1_bull = bool(prev1["psar_bull"])
+    prev_flag = None if prev_sideways else _check_flag_setup(df.iloc[:-1])
 
-    # Jika SAR baru saja resmi pindah pada candle ini, tidak perlu kirim sinyal resmi pindah
+    # --- 1. PENGAMAN ANTI-TERLAMBAT: SAR BARU RESMI PINDAH (TITIK KE-1) ---
     if prev1_bull != curr_bull:
-        return None
+        flip_dir = "buy" if curr_bull else "sell"
 
-    # --- PRE-ALERT (2 LAPIS): SAR AKAN SEGERA BERUBAH ---
-    near_limit = min(4.5, max(1.5, 0.75 * atr))
-    early_limit = min(6.0, max(3.5, 1.40 * atr))
-    prev1_near_limit = min(4.5, max(1.5, 0.75 * prev1_atr))
-    prev1_early_limit = min(6.0, max(3.5, 1.40 * prev1_atr))
+        # Cek apakah 1 atau 2 candle sebelumnya sudah mengirim Pre-Alert SAR searah (anti-dobel)
+        _, _, prev1_proj_sar = calculate_psar(df.iloc[:-1], start=0.02, inc=0.02, max_af=0.20)
+        prev1_already_pre = _eval_sar_prealert_bar(
+            df.iloc[:-1],
+            prev1_proj_sar,
+            flip_dir,
+            active_flag=prev_flag,
+            sideways=prev_sideways,
+            sideways_wide=prev_sideways_wide,
+            box_low=box_low,
+            box_high=box_high,
+            verbose=False,
+        )
+        prev2_already_pre = False
+        if (not prev1_already_pre) and len(df) >= 6:
+            prev2_bull = bool(df["psar_bull"].iloc[-3])
+            if prev2_bull == prev1_bull:
+                prev2_flag = None if prev_sideways else _check_flag_setup(df.iloc[:-2])
+                prev2_already_pre = _eval_sar_prealert_bar(
+                    df.iloc[:-2],
+                    float(prev1["psar"]),
+                    flip_dir,
+                    active_flag=prev2_flag,
+                    sideways=prev_sideways,
+                    sideways_wide=prev_sideways_wide,
+                    box_low=box_low,
+                    box_high=box_high,
+                    verbose=False,
+                )
 
-    # A. SAR saat ini masih SELL (di atas), harga mendekati Next SAR -> AKAN BERUBAH KE BUY
-    if not curr_bull:
-        if active_flag is not None and active_flag[0] == "sell":
-            print("Pre-Alert SAR BUY ditahan: struktur Bear Flag masih aktif.")
+        if prev1_already_pre or prev2_already_pre:
             return None
-        if _is_weak_counter_trend_sar(df, "buy", sideways=sideways):
-            print("Pre-Alert SAR BUY ditahan: lawan tren 3 EMA kuat & harga belum menyentuh EMA 21.")
+
+        if (not sideways) and _is_weak_counter_trend_sar(df, flip_dir, sideways=False):
+            print(f"SAR Titik ke-1 {flip_dir.upper()} ditahan: lawan tren 3 EMA kuat & belum menyentuh EMA 21.")
             return None
-        if _had_recent_ema9_bounce_without_ema21_touch(df, "buy", lookback=3):
-            print("Pre-Alert SAR BUY ditahan: pantulan EMA 9 BUY sudah berjalan.")
+        if (not sideways) and _had_recent_ema9_bounce_without_ema21_touch(df, flip_dir, lookback=3):
+            print(f"SAR Titik ke-1 {flip_dir.upper()} ditahan: pantulan EMA 9 {flip_dir.upper()} sudah berjalan.")
             return None
+        if sideways and sideways_wide:
+            if not _has_wide_box_room(
+                float(curr["close"]), flip_dir, atr, box_low, box_high, min_pts=3.0, min_atr_mult=0.80
+            ):
+                print(f"SAR Titik ke-1 {flip_dir.upper()} ditahan: terlalu dekat batas kotak sideways lebar.")
+                return None
 
-        dist_to_flip = next_sar - float(curr["close"])
-        prev_dist = float(curr["psar"]) - float(prev1["close"])
-        approaching = (
-            (curr["close"] >= curr["open"])
-            or (curr["high"] >= prev1["high"])
-            or (dist_to_flip < prev_dist)
-        )
-
-        near_hit = 0 < dist_to_flip <= near_limit
-        early_hit = (
-            (0 < dist_to_flip <= early_limit)
-            and (curr["close"] > curr["open"])
-            and (curr["close"] > curr["ema9"])
-        )
-
-        prev1_approaching = (
-            (prev1["close"] >= prev1["open"])
-            or (prev1["high"] >= prev2["high"])
-            or (prev_dist < (float(prev1["psar"]) - float(prev2["close"])))
-        )
-        prev1_near_hit = 0 < prev_dist <= prev1_near_limit
-        prev1_early_hit = (
-            (0 < prev_dist <= prev1_early_limit)
-            and (prev1["close"] > prev1["open"])
-            and (prev1["close"] > prev1["ema9"])
-        )
-        prev1_already_pre = (not prev1_bull) and prev1_approaching and (prev1_near_hit or prev1_early_hit)
-
-        if (near_hit or early_hit) and approaching and not prev1_already_pre:
+        if flip_dir == "buy":
             return (
-                "🟡 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE BUY</b>",
+                "🟢 <b>SAR M5 TITIK KE-1: PINDAH KE BUY (Siap SAR 1–2)</b>",
                 "",
                 "buy",
-                "sar_prealert",
+                "sar_flip_dot1",
             )
-
-    # B. SAR saat ini masih BUY (di bawah), harga mendekati Next SAR -> AKAN BERUBAH KE SELL
-    if curr_bull:
-        if active_flag is not None and active_flag[0] == "buy":
-            print("Pre-Alert SAR SELL ditahan: struktur Bull Flag masih aktif.")
-            return None
-        if _is_weak_counter_trend_sar(df, "sell", sideways=sideways):
-            print("Pre-Alert SAR SELL ditahan: lawan tren 3 EMA kuat & harga belum menyentuh EMA 21.")
-            return None
-        if _had_recent_ema9_bounce_without_ema21_touch(df, "sell", lookback=3):
-            print("Pre-Alert SAR SELL ditahan: pantulan EMA 9 SELL sudah berjalan.")
-            return None
-
-        dist_to_flip = float(curr["close"]) - next_sar
-        prev_dist = float(prev1["close"]) - float(curr["psar"])
-        approaching = (
-            (curr["close"] <= curr["open"])
-            or (curr["low"] <= prev1["low"])
-            or (dist_to_flip < prev_dist)
+        return (
+            "🔴 <b>SAR M5 TITIK KE-1: PINDAH KE SELL (Siap SAR 1–2)</b>",
+            "",
+            "sell",
+            "sar_flip_dot1",
         )
 
-        near_hit = 0 < dist_to_flip <= near_limit
-        early_hit = (
-            (0 < dist_to_flip <= early_limit)
-            and (curr["close"] < curr["open"])
-            and (curr["close"] < curr["ema9"])
-        )
+    # --- 2. PRE-ALERT SAR (2 LAPIS): SAR AKAN SEGERA BERUBAH ---
+    target_dir = "buy" if (not curr_bull) else "sell"
+    curr_pre = _eval_sar_prealert_bar(
+        df,
+        next_sar,
+        target_dir,
+        active_flag=active_flag,
+        sideways=sideways,
+        sideways_wide=sideways_wide,
+        box_low=box_low,
+        box_high=box_high,
+        verbose=True,
+    )
+    if not curr_pre:
+        return None
 
-        prev1_approaching = (
-            (prev1["close"] <= prev1["open"])
-            or (prev1["low"] <= prev2["low"])
-            or (prev_dist < (float(prev2["close"]) - float(prev1["psar"])))
-        )
-        prev1_near_hit = 0 < prev_dist <= prev1_near_limit
-        prev1_early_hit = (
-            (0 < prev_dist <= prev1_early_limit)
-            and (prev1["close"] < prev1["open"])
-            and (prev1["close"] < prev1["ema9"])
-        )
-        prev1_already_pre = prev1_bull and prev1_approaching and (prev1_near_hit or prev1_early_hit)
+    prev1_already_pre = _eval_sar_prealert_bar(
+        df.iloc[:-1],
+        float(curr["psar"]),
+        target_dir,
+        active_flag=prev_flag,
+        sideways=prev_sideways,
+        sideways_wide=prev_sideways_wide,
+        box_low=box_low,
+        box_high=box_high,
+        verbose=False,
+    )
+    if prev1_already_pre:
+        print(f"Pre-Alert SAR {target_dir.upper()} ditahan: sudah terkirim di candle sebelumnya.")
+        return None
 
-        if (near_hit or early_hit) and approaching and not prev1_already_pre:
-            return (
-                "🟠 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE SELL</b>",
-                "",
-                "sell",
-                "sar_prealert",
-            )
-
-    return None
+    if target_dir == "buy":
+        return (
+            "🟡 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE BUY</b>",
+            "",
+            "buy",
+            "sar_prealert",
+        )
+    return (
+        "🟠 <b>PRE-ALERT SAR M5: AKAN BERUBAH KE SELL</b>",
+        "",
+        "sell",
+        "sar_prealert",
+    )
 
 
 # ==================== EVALUASI POTENSI TITIK KE-2 SAR ====================
@@ -2908,39 +3091,72 @@ def main():
 
     sw_info = evaluate_sideways_lifecycle(df)
     sideways = sw_info["curr_sideways"]
+    sideways_wide = bool(sw_info.get("is_wide", False))
     sw_reason = sw_info["sw_reason"]
     breakout_note = sw_info["breakout_note"]
+    box_low = float(sw_info["box_low"])
+    box_high = float(sw_info["box_high"])
 
     trend_dir, trend_display = determine_market_trend(df)
-    active_flag = _check_flag_setup(df)
+    active_flag = None if sideways else _check_flag_setup(df)
 
-    # 1. Notifikasi khusus saat SIDEWAYS AWAL TERBENTUK (hanya event "started", tanpa notif sideways tertutup)
-    sw_start_signal = build_sideways_event_signal(sw_info) if sw_info.get("event") == "started" else None
+    # 1. Notifikasi siklus SIDEWAYS: AWAL TERBENTUK (Sempit/Lebar) & TERTUTUP/BERAKHIR (Breakout / Alami)
+    sw_event_signal = build_sideways_event_signal(sw_info)
 
-    # 2. Urutan prioritas sinyal (HANYA PRE-ALERT, tanpa sinyal resmi pindah / breakout resmi):
-    # - Saat SIDEWAYS: tidak kirim pre-alert biasa, HANYA kirim Pre-Alert saat sideways mau breakout (~1 candle lebih awal).
-    # - Saat PASAR AKTIF: Pre-Alert Struktur Istirahat -> Pre-Alert Pullback EMA 9 -> Pre-Alert SAR.
+    # 2. Deteksi sinyal utama (Pre-Alert Breakout Sideways dimatikan dulu):
+    # - Saat SIDEWAYS SEMPIT : hening total sampai sideways berakhir.
+    # - Saat SIDEWAYS LEBAR  : tetap pantau Pre-Alert SAR / SAR Titik ke-1 (kecuali di candle awal sideways).
+    # - Saat PASAR AKTIF     : Pre-Alert Flag -> Pre-Alert Pullback EMA 9 -> Pre-Alert SAR / SAR Titik ke-1.
     signal = None
     if sideways:
-        signal = detect_sideways_breakout_prealert(df, sw_info)
+        if sideways_wide and sw_info.get("event") != "started":
+            signal = detect_sar_m5_signal(
+                df,
+                next_sar,
+                active_flag=None,
+                sideways=True,
+                sideways_wide=True,
+                box_low=box_low,
+                box_high=box_high,
+                prev_sideways=bool(sw_info.get("prev_sideways", False)),
+                prev_sideways_wide=bool(sw_info.get("prev_is_wide", False)),
+            )
     else:
         signal = detect_rest_structure_m5(df)
         if signal is None:
             signal = detect_ema9_pullback_m5(df)
         if signal is None:
-            signal = detect_sar_m5_signal(df, next_sar, active_flag=active_flag, sideways=sideways)
+            signal = detect_sar_m5_signal(
+                df,
+                next_sar,
+                active_flag=active_flag,
+                sideways=False,
+                sideways_wide=False,
+                box_low=box_low,
+                box_high=box_high,
+                prev_sideways=bool(sw_info.get("prev_sideways", False)),
+                prev_sideways_wide=bool(sw_info.get("prev_is_wide", False)),
+            )
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
 
     if sideways:
-        sw_text = f"⚠️ SEDANG SIDEWAYS ({sw_reason})"
+        sw_mode_tag = "LEBAR — SAR Aktif" if sideways_wide else "SEMPIT — Hening"
+        sw_text = f"⚠️ SEDANG SIDEWAYS [{sw_mode_tag}] ({sw_reason})"
     elif breakout_note:
         sw_text = f"✅ TIDAK SIDEWAYS ({breakout_note})"
     else:
         sw_text = "✅ TIDAK SIDEWAYS (Pasar Aktif)"
 
-    sw_banner = "⚠️ <b>PERINGATAN: PASAR SEDANG SIDEWAYS</b>\n" if sideways else ""
+    if sideways:
+        sw_banner = (
+            "⚠️ <b>PERINGATAN: SIDEWAYS LEBAR (SAR Aktif)</b>\n"
+            if sideways_wide
+            else "⚠️ <b>PERINGATAN: SIDEWAYS SEMPIT (Hening)</b>\n"
+        )
+    else:
+        sw_banner = ""
 
     atr_val = float(curr["atr"])
     if atr_val < 4.0:
@@ -2950,12 +3166,32 @@ def main():
     else:
         atr_label = "<b>(Rapat)</b>"
 
-    # Kirim notifikasi SIDEWAYS AWAL TERBENTUK jika baru masuk fase sideways
-    if sw_start_signal:
-        sw_title, sw_detail = sw_start_signal
+    # Kirim notifikasi SIDEWAYS AWAL TERBENTUK / SIDEWAYS TERTUTUP BERAKHIR
+    if sw_event_signal:
+        sw_title, sw_detail = sw_event_signal
+        extra_sig_block = ""
+        if sw_info.get("event") in ("ended_breakout", "ended_natural") and signal is not None:
+            s_title, _s_detail, s_dir, s_kind = signal
+            s_entry = calculate_data_driven_entry(
+                df=df,
+                signal_direction=s_dir,
+                signal_kind=s_kind,
+                next_sar=next_sar,
+                sw_info=sw_info,
+                trend_dir=trend_dir,
+                active_flag=active_flag,
+            )
+            s_sep = "" if s_entry.startswith("\n") else " "
+            extra_sig_block = (
+                f"\n\n{s_title}\n"
+                f"Arah Tren: {trend_display}\n"
+                f"Titik Entri {s_dir.upper()}:{s_sep}{s_entry}"
+            )
+
         sw_msg = (
             f"{sw_title}\n"
-            f"{sw_detail}\n\n"
+            f"{sw_detail}"
+            f"{extra_sig_block}\n\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
@@ -2965,10 +3201,10 @@ def main():
             f"Candle: {candle_range}"
         )
         send_telegram(sw_msg)
-        print(f"Notifikasi Awal Sideways terkirim: {sw_title}")
+        print(f"Notifikasi Siklus Sideways terkirim: {sw_title} (event={sw_info.get('event')})")
         return
 
-    # Kirim sinyal PRE-ALERT jika ada
+    # Kirim sinyal PRE-ALERT / SAR TITIK KE-1 jika ada
     if signal:
         title, _detail, direction, signal_kind = signal
         entry_text = calculate_data_driven_entry(
@@ -2981,11 +3217,9 @@ def main():
             active_flag=active_flag,
         )
         entry_sep = "" if entry_text.startswith("\n") else " "
-        box_low = sw_info["box_low"]
-        box_high = sw_info["box_high"]
         box_line = (
-            f"Kotak Sideways Terkunci: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
-            if signal_kind == "sideways_breakout_prealert"
+            f"Kotak Sideways Lebar: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
+            if (sideways and sideways_wide)
             else ""
         )
         msg = (
@@ -3002,20 +3236,15 @@ def main():
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
-        print(f"Pre-Alert M5 terkirim: {title} | Kind={signal_kind} | Sideways={sideways} | Tren={trend_dir}")
+        print(f"Sinyal M5 terkirim: {title} | Kind={signal_kind} | Sideways={sideways} (Wide={sideways_wide}) | Tren={trend_dir}")
         return
 
     if TEST_MODE:
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
         strong_3ema_dir = "" if sideways else _strong_3ema_trend_dir(df)
         if sideways:
-            sw_bo_dir = _eval_sideways_bo_prealert_bar(df, sw_info["box_low"], sw_info["box_high"])
-            if sw_bo_dir:
-                sample_kind = "sideways_breakout_prealert"
-                sample_dir = sw_bo_dir
-            else:
-                sample_kind = "sar_flip"
-                sample_dir = curr_dir
+            sample_kind = "sar_flip"
+            sample_dir = curr_dir
         elif active_flag is not None:
             sample_kind = "flag_prealert"
             sample_dir = active_flag[0]
@@ -3039,16 +3268,19 @@ def main():
             active_flag=active_flag,
         )
         fvg_m15_text = _format_nearest_fvg_m15_text(df, sample_dir, atr_val)
-        box_low = sw_info["box_low"]
-        box_high = sw_info["box_high"]
+        box_label = (
+            ("Kotak Sideways Lebar" if sideways_wide else "Kotak Sideways Sempit")
+            if sw_info.get("box_locked")
+            else "Kotak 10 Candle"
+        )
         sample_sep = "" if sample_entry.startswith("\n") else " "
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (Pre-Alert Only + FVG M15 + Sideways)</b>\n"
+            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (Fokus SAR 1–2 + Sideways Lebar/Sempit)</b>\n"
             f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
             f"Titik Entri {sample_dir.upper()}:{sample_sep}{sample_entry}\n\n"
             f"FVG M15 Segar ({sample_dir.upper()}): {fvg_m15_text}\n"
-            f"{'Kotak Sideways Terkunci' if sw_info.get('box_locked') else 'Kotak 10 Candle'}: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
+            f"{box_label}: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
@@ -3060,7 +3292,7 @@ def main():
         send_telegram(msg)
         print("Test mode terkirim.")
     else:
-        print(f"Tidak ada Pre-Alert M5. Sideways={sideways} ({sw_reason})")
+        print(f"Tidak ada sinyal M5. Sideways={sideways} (Wide={sideways_wide}) ({sw_reason})")
 
 
 if __name__ == "__main__":
