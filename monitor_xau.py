@@ -1,4 +1,4 @@
-# monitor_xau.py — Bot Pantau XAU/USD M5 (Fokus SAR 1–2 + Sideways Lebar/Sempit + Pullback EMA 9 & Flag)
+# monitor_xau.py — Bot Pantau XAU/USD M5 (Fokus SAR 1–2 + Sideways Lebar/Sempit | Pullback EMA 9 & Flag Nonaktif Sementara)
 import json
 import os
 import random
@@ -3075,6 +3075,12 @@ def format_candle_range_wib(dt_val: pd.Timestamp) -> str:
     return f"{dt_val.strftime('%d-%m-%Y %H:%M')}–{end_dt.strftime('%H:%M')} WIB"
 
 
+def _append_trend_alignment_tag(title: str, signal_dir: str, trend_dir: str) -> str:
+    """Tempelkan status searah / berlawanan tren langsung di judul sinyal (Opsi B)."""
+    tag = "✅ Searah Tren" if signal_dir == trend_dir else "⚠️ Berlawanan Tren"
+    return f"{title} <b>({tag})</b>"
+
+
 def main():
     df_raw = get_xau_data(interval=INTERVAL, outputsize=400)
     df, next_sar = add_indicators(df_raw)
@@ -3089,15 +3095,16 @@ def main():
     box_high = float(sw_info["box_high"])
 
     trend_dir, trend_display = determine_market_trend(df)
-    active_flag = None if sideways else _check_flag_setup(df)
+    # Pullback EMA 9 & Struktur Istirahat (Flag) dinonaktifkan sementara
+    active_flag = None
 
     # 1. Notifikasi siklus SIDEWAYS: AWAL TERBENTUK (Sempit/Lebar) & TERTUTUP/BERAKHIR (Breakout / Alami)
     sw_event_signal = build_sideways_event_signal(sw_info)
 
-    # 2. Deteksi sinyal utama (Fokus #1 Flip SAR; Pre-Alert Breakout Sideways dimatikan dulu):
+    # 2. Deteksi sinyal utama (Hanya fokus Flip SAR; Pullback EMA 9, Flag & Pre-Alert Breakout dimatikan sementara):
     # - Saat SIDEWAYS SEMPIT : hening total sampai sideways berakhir.
     # - Saat SIDEWAYS LEBAR  : tetap pantau Pre-Alert SAR / SAR Titik ke-1 (kecuali di candle awal sideways).
-    # - Saat PASAR AKTIF     : Pre-Alert SAR / SAR Titik ke-1 (Prioritas #1) -> Pre-Alert Flag -> Pre-Alert Pullback EMA 9.
+    # - Saat PASAR AKTIF     : Pre-Alert SAR / SAR Titik ke-1.
     signal = None
     if sideways:
         if sideways_wide and sw_info.get("event") != "started":
@@ -3116,7 +3123,7 @@ def main():
         signal = detect_sar_m5_signal(
             df,
             next_sar,
-            active_flag=active_flag,
+            active_flag=None,
             sideways=False,
             sideways_wide=False,
             box_low=box_low,
@@ -3124,10 +3131,6 @@ def main():
             prev_sideways=bool(sw_info.get("prev_sideways", False)),
             prev_sideways_wide=bool(sw_info.get("prev_is_wide", False)),
         )
-        if signal is None:
-            signal = detect_rest_structure_m5(df)
-        if signal is None:
-            signal = detect_ema9_pullback_m5(df)
 
     candle_range = format_candle_range_wib(curr["datetime"])
     sar_pos = "Bullish / BUY (Di bawah candle)" if bool(curr["psar_bull"]) else "Bearish / SELL (Di atas candle)"
@@ -3157,12 +3160,16 @@ def main():
     else:
         atr_label = "<b>(Rapat)</b>"
 
+    atr_top_line = f"ATR(14): {curr['atr']:.2f} {atr_label}"
+
     # Kirim notifikasi SIDEWAYS AWAL TERBENTUK / SIDEWAYS TERTUTUP BERAKHIR
     if sw_event_signal:
         sw_title, sw_detail = sw_event_signal
         extra_sig_block = ""
+        adx_bottom_line = f"ADX(14): {curr['adx']:.1f} | {atr_top_line}"
         if sw_info.get("event") in ("ended_breakout", "ended_natural") and signal is not None:
             s_title, _s_detail, s_dir, s_kind = signal
+            s_title_tagged = _append_trend_alignment_tag(s_title, s_dir, trend_dir)
             s_entry = calculate_data_driven_entry(
                 df=df,
                 signal_direction=s_dir,
@@ -3170,14 +3177,16 @@ def main():
                 next_sar=next_sar,
                 sw_info=sw_info,
                 trend_dir=trend_dir,
-                active_flag=active_flag,
+                active_flag=None,
             )
             s_sep = "" if s_entry.startswith("\n") else " "
             extra_sig_block = (
-                f"\n\n{s_title}\n"
+                f"\n\n{s_title_tagged}\n"
                 f"Arah Tren: {trend_display}\n"
+                f"{atr_top_line}\n"
                 f"Titik Entri {s_dir.upper()}:{s_sep}{s_entry}"
             )
+            adx_bottom_line = f"ADX(14): {curr['adx']:.1f}"
 
         sw_msg = (
             f"{sw_title}\n"
@@ -3187,7 +3196,7 @@ def main():
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
-            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
+            f"{adx_bottom_line}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
@@ -3195,9 +3204,10 @@ def main():
         print(f"Notifikasi Siklus Sideways terkirim: {sw_title} (event={sw_info.get('event')})")
         return
 
-    # Kirim sinyal PRE-ALERT / SAR TITIK KE-1 jika ada
+    # Kirim sinyal PRE-ALERT SAR / SAR TITIK KE-1 jika ada
     if signal:
         title, _detail, direction, signal_kind = signal
+        title_tagged = _append_trend_alignment_tag(title, direction, trend_dir)
         entry_text = calculate_data_driven_entry(
             df=df,
             signal_direction=direction,
@@ -3205,7 +3215,7 @@ def main():
             next_sar=next_sar,
             sw_info=sw_info,
             trend_dir=trend_dir,
-            active_flag=active_flag,
+            active_flag=None,
         )
         entry_sep = "" if entry_text.startswith("\n") else " "
         box_line = (
@@ -3214,40 +3224,27 @@ def main():
             else ""
         )
         msg = (
-            f"{title}\n"
+            f"{title_tagged}\n"
             f"Arah Tren: {trend_display}\n"
+            f"{atr_top_line}\n"
             f"Titik Entri {direction.upper()}:{entry_sep}{entry_text}\n\n"
             f"{box_line}"
             f"Pair: <b>{SYMBOL} (M5)</b>\n"
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
-            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
+            f"ADX(14): {curr['adx']:.1f}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
-        print(f"Sinyal M5 terkirim: {title} | Kind={signal_kind} | Sideways={sideways} (Wide={sideways_wide}) | Tren={trend_dir}")
+        print(f"Sinyal M5 terkirim: {title_tagged} | Kind={signal_kind} | Sideways={sideways} (Wide={sideways_wide}) | Tren={trend_dir}")
         return
 
     if TEST_MODE:
         curr_dir = "buy" if bool(curr["psar_bull"]) else "sell"
-        strong_3ema_dir = "" if sideways else _strong_3ema_trend_dir(df)
-        if sideways:
-            sample_kind = "sar_flip"
-            sample_dir = curr_dir
-        elif active_flag is not None:
-            sample_kind = "flag_prealert"
-            sample_dir = active_flag[0]
-        elif strong_3ema_dir and _is_ema9_pullback_candle(df, strong_3ema_dir):
-            sample_kind = "ema9_pullback_prealert"
-            sample_dir = strong_3ema_dir
-        elif strong_3ema_dir and strong_3ema_dir != curr_dir:
-            sample_kind = "ema9_pullback_prealert"
-            sample_dir = strong_3ema_dir
-        else:
-            sample_kind = "sar_flip"
-            sample_dir = curr_dir
+        sample_kind = "sar_flip"
+        sample_dir = curr_dir
 
         sample_entry = calculate_data_driven_entry(
             df=df,
@@ -3256,7 +3253,7 @@ def main():
             next_sar=next_sar,
             sw_info=sw_info,
             trend_dir=trend_dir,
-            active_flag=active_flag,
+            active_flag=None,
         )
         fvg_m15_text = _format_nearest_fvg_m15_text(df, sample_dir, atr_val)
         box_label = (
@@ -3265,10 +3262,16 @@ def main():
             else "Kotak 10 Candle"
         )
         sample_sep = "" if sample_entry.startswith("\n") else " "
+        test_title = _append_trend_alignment_tag(
+            "ℹ️ <b>TEST MODE — Bot XAU/USD M5 (Fokus SAR 1–2 + Sideways)</b>",
+            sample_dir,
+            trend_dir,
+        )
         msg = (
-            f"ℹ️ <b>TEST MODE — Bot XAU/USD M5 (Fokus SAR 1–2 + Sideways Lebar/Sempit)</b>\n"
+            f"{test_title}\n"
             f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
+            f"{atr_top_line}\n"
             f"Titik Entri {sample_dir.upper()}:{sample_sep}{sample_entry}\n\n"
             f"FVG M15 Segar ({sample_dir.upper()}): {fvg_m15_text}\n"
             f"{box_label}: <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_high - box_low:.2f} poin)\n"
@@ -3276,7 +3279,7 @@ def main():
             f"Close M5: <b>{curr['close']:.2f}</b>\n"
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
-            f"ADX(14): {curr['adx']:.1f} | ATR(14): {curr['atr']:.2f} {atr_label}\n"
+            f"ADX(14): {curr['adx']:.1f}\n"
             f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
