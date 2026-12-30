@@ -22,7 +22,8 @@ SYMBOL = "XAU/USD"
 INTERVAL = "5min"
 TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
 
-SIDEWAYS_WINDOW = 10  # Batas seragam 10 candle M5 (50 menit) untuk filter sideways & kotak breakout
+SIDEWAYS_WINDOW = 10  # Batas 10 candle M5 (50 menit) untuk filter sideways utama & kotak breakout
+SIDEWAYS_SHORT_WINDOW = 6  # Deteksi dini kotak datar 6 candle M5 (30 menit) agar tidak telat
 
 
 # ==================== PENGAMBILAN DATA ====================
@@ -1544,42 +1545,145 @@ def calculate_data_driven_entry(
     return _format_entry_output(_format_price_zone(z_lo, z_hi), note, magnet)
 
 
-# ==================== FILTER ANTI-SIDEWAYS M5 (10 CANDLE / 50 MENIT) ====================
+# ==================== FILTER ANTI-SIDEWAYS M5 (6 CANDLE DINI + 10 CANDLE UTAMA) ====================
 
-def is_sideways_m5(df: pd.DataFrame):
-    """Deteksi pasar M5 sideways/choppy pada jendela 10 candle (50 menit)."""
+def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
+    """
+    Deteksi pasar M5 sideways/choppy pada 2 jendela:
+    - Jendela pendek 6 candle (30 menit): tangkap kotak datar sempit & kocokan EMA 9 lebih awal
+      sebelum 10 candle (50 menit) penuh terkumpul.
+    - Jendela utama 10 candle (50 menit): SAR bolak-balik (termasuk saat ADX melandai / kotak datar),
+      kocokan EMA 21, pita 3 EMA menyatu, rentang sempit, dan ADX lemah.
+    Return: (is_sideways, reason, box_window_size)
+    """
+    win = SIDEWAYS_WINDOW
+    short_win = SIDEWAYS_SHORT_WINDOW
     if len(df) < 35:
-        return False, ""
+        return False, "", win
 
     curr = df.iloc[-1]
     atr = float(curr["atr"]) if not pd.isna(curr["atr"]) else 0.0
     adx = float(curr["adx"]) if not pd.isna(curr["adx"]) else 0.0
     if atr <= 0:
-        return False, ""
+        return False, "", win
 
-    win = SIDEWAYS_WINDOW
     recent10 = df.iloc[-win:]
+    recent6 = df.iloc[-short_win:]
     prev_10 = df.iloc[-(win + 1)]
+    prev_6 = df.iloc[-(short_win + 1)]
     prev_5 = df.iloc[-6]
 
-    # 1. Cek SAR bolak-balik (whipsaw) pada 10 candle SEBELUM candle terakhir (50 menit)
+    ema9 = float(curr["ema9"])
+    ema21 = float(curr["ema21"])
+    ema50 = float(curr["ema50"])
+
+    box6_range = float(recent6["high"].max() - recent6["low"].min())
+    box10_range = float(recent10["high"].max() - recent10["low"].min())
+
+    # Metrik jendela pendek 6 candle (30 menit) untuk deteksi dini kotak datar & kocokan EMA 9
+    ema9_move_6 = abs(ema9 - float(prev_6["ema9"]))
+    ema9_move_3 = abs(ema9 - float(df["ema9"].iloc[-4]))
+    flat_ema9_6 = (ema9_move_6 <= max(1.6, 0.70 * atr)) or (ema9_move_3 <= max(0.95, 0.38 * atr))
+    ema9_sides6 = [1 if c >= e else -1 for c, e in zip(recent6["close"], recent6["ema9"])]
+    ema9_flips6 = sum(1 for i in range(1, len(ema9_sides6)) if ema9_sides6[i] != ema9_sides6[i - 1])
+    ema9_touches6 = sum(
+        1 for lo, hi, e in zip(recent6["low"], recent6["high"], recent6["ema9"])
+        if lo <= e <= hi
+    )
+    bull_bars6 = sum(1 for o, c in zip(recent6["open"], recent6["close"]) if c > o)
+    bear_bars6 = sum(1 for o, c in zip(recent6["open"], recent6["close"]) if c < o)
+    has_two_way6 = (bull_bars6 >= 2 and bear_bars6 >= 2)
+    highs6 = recent6["high"].tolist()
+    lows6 = recent6["low"].tolist()
+    overlap_pairs6 = sum(
+        1 for i in range(1, short_win)
+        if min(highs6[i], highs6[i - 1]) > max(lows6[i], lows6[i - 1])
+    )
+    net_move6 = abs(float(recent6["close"].iloc[-1]) - float(recent6["open"].iloc[0]))
+
+    adx_prev5 = float(prev_5["adx"]) if not pd.isna(prev_5["adx"]) else adx
+    adx_cooling = adx <= (adx_prev5 + 0.5)
+
+    # 1. Cek SAR bolak-balik (whipsaw) — termasuk saat pasar melandai / kotak 30 menit sudah sempit
     prior_sar = df["psar_bull"].iloc[-(win + 1):-1].tolist()
     prior_sar_flips = sum(
         1 for i in range(1, len(prior_sar)) if prior_sar[i] != prior_sar[i - 1]
     )
-    if prior_sar_flips >= 3 or (prior_sar_flips >= 2 and adx < 20.0):
-        return True, f"SAR bolak-balik ({prior_sar_flips}x flip dalam 50 menit terakhir)"
+    recent10_sar = recent10["psar_bull"].tolist()
+    curr_sar_flips = sum(
+        1 for i in range(1, len(recent10_sar)) if recent10_sar[i] != recent10_sar[i - 1]
+    )
+    sar_box_win = (
+        short_win
+        if (box6_range <= max(5.5, 2.2 * atr) and box10_range > 1.45 * max(0.01, box6_range))
+        else win
+    )
 
-    # 2. Cek harga mengocok EMA 21 + kemiringan EMA 21 datar + pita 3 EMA menyatu
+    if prior_sar_flips >= 3 or (prior_sar_flips >= 2 and adx < 20.0):
+        return True, f"SAR bolak-balik ({prior_sar_flips}x flip dalam 50 menit terakhir)", sar_box_win
+    if prior_sar_flips >= 2 and (
+        box6_range <= max(5.5, 2.2 * atr)
+        or (adx < 26.0 and adx_cooling and flat_ema9_6)
+    ):
+        return (
+            True,
+            f"SAR bolak-balik saat pasar melandai ({prior_sar_flips}x flip, ADX {adx:.1f}, rentang 30m {box6_range:.2f} poin)",
+            sar_box_win,
+        )
+    if curr_sar_flips >= 2 and box6_range <= max(5.2, 2.1 * atr) and flat_ema9_6:
+        return (
+            True,
+            f"SAR bolak-balik di kotak sempit ({curr_sar_flips}x flip, rentang 30m {box6_range:.2f} poin)",
+            short_win,
+        )
+
+    # 2. Deteksi dini kotak datar 6 candle (30 menit) & kocokan EMA 9
+    if (
+        box6_range < max(4.2, 1.85 * atr)
+        and flat_ema9_6
+        and (
+            ema9_flips6 >= 2
+            or (
+                has_two_way6
+                and overlap_pairs6 >= 4
+                and ema9_touches6 >= 3
+                and net_move6 <= 0.60 * max(0.01, box6_range)
+            )
+        )
+    ):
+        return (
+            True,
+            f"Kotak datar 30 menit sempit ({box6_range:.2f} poin, {ema9_flips6}x potong EMA 9)",
+            short_win,
+        )
+
+    if (
+        flat_ema9_6
+        and box6_range <= max(5.8, 2.35 * atr)
+        and has_two_way6
+        and overlap_pairs6 >= 4
+        and (
+            ema9_flips6 >= 3
+            or (
+                ema9_flips6 >= 2
+                and ema9_touches6 >= 5
+                and net_move6 <= 0.45 * max(0.01, box6_range)
+            )
+        )
+    ):
+        return (
+            True,
+            f"EMA 9 datar & dikocok 30 menit ({ema9_flips6}x balik sisi, rentang {box6_range:.2f} poin)",
+            short_win,
+        )
+
+    # 3. Cek harga mengocok EMA 21 + kemiringan EMA 21 datar + pita 3 EMA menyatu (10 candle / 50 menit)
     sides = [1 if c >= e else -1 for c, e in zip(recent10["close"], recent10["ema21"])]
     side_flips = sum(1 for i in range(1, len(sides)) if sides[i] != sides[i - 1])
     ema21_touches = sum(
         1 for lo, hi, e in zip(recent10["low"], recent10["high"], recent10["ema21"])
         if lo <= e <= hi
     )
-    ema9 = float(curr["ema9"])
-    ema21 = float(curr["ema21"])
-    ema50 = float(curr["ema50"])
     ema21_move = abs(ema21 - float(prev_10["ema21"]))
     ema21_move_5 = abs(ema21 - float(prev_5["ema21"]))
     ema9_21_gap = abs(ema9 - ema21)
@@ -1592,27 +1696,36 @@ def is_sideways_m5(df: pd.DataFrame):
     tight_ribbon = ema_ribbon <= max(2.2, 0.65 * atr)
 
     if side_flips >= 4:
-        return True, f"Whipsaw ekstrem EMA 21 ({side_flips}x potong dalam 50 menit)"
+        return True, f"Whipsaw ekstrem EMA 21 ({side_flips}x potong dalam 50 menit)", win
     if flat_ema21 and (side_flips >= 3 or ema21_touches >= 6):
-        return True, (
-            f"EMA 21 datar & dikocok ({side_flips}x balik sisi, {ema21_touches}/10 candle sentuh)"
+        return (
+            True,
+            f"EMA 21 datar & dikocok ({side_flips}x balik sisi, {ema21_touches}/10 candle sentuh)",
+            win,
         )
     if very_flat_ema21 and very_tight_ema and (side_flips >= 2 or ema21_touches >= 4):
-        return True, (
-            f"EMA 9-21 berimpit & datar (jarak {ema9_21_gap:.2f} poin, {ema21_touches}/10 candle sentuh EMA 21)"
+        return (
+            True,
+            f"EMA 9-21 berimpit & datar (jarak {ema9_21_gap:.2f} poin, {ema21_touches}/10 candle sentuh EMA 21)",
+            win,
         )
     if flat_ema21 and tight_ribbon and (side_flips >= 2 or ema21_touches >= 5):
-        return True, f"3 EMA menyatu & datar (lebar pita {ema_ribbon:.2f} poin)"
+        return True, f"3 EMA menyatu & datar (lebar pita {ema_ribbon:.2f} poin)", win
 
-    # 3. Cek rentang gerak sempit (pasar mati) pada 10 candle (50 menit) & ADX lemah
-    box_range = float(recent10["high"].max() - recent10["low"].min())
-    if box_range < max(4.5, 2.0 * atr):
-        return True, f"Rentang harga 50 menit terlalu sempit ({box_range:.2f} poin)"
+    # 4. Cek rentang gerak sempit (pasar mati) pada 10 candle (50 menit) & ADX lemah
+    if box10_range < max(4.5, 2.0 * atr):
+        return True, f"Rentang harga 50 menit terlalu sempit ({box10_range:.2f} poin)", win
 
     if adx < 18.0 and flat_ema21 and tight_ema:
-        return True, f"Tren lemah/datar (ADX {adx:.1f}, jarak EMA 9-21 {ema9_21_gap:.2f} poin)"
+        return True, f"Tren lemah/datar (ADX {adx:.1f}, jarak EMA 9-21 {ema9_21_gap:.2f} poin)", win
 
-    return False, ""
+    return False, "", win
+
+
+def is_sideways_m5(df: pd.DataFrame):
+    """Deteksi pasar M5 sideways/choppy (wrapper kompatibilitas mengembalikan (bool, reason))."""
+    is_sw, reason, _box_win = _detect_sideways_m5(df)
+    return is_sw, reason
 
 
 def _is_clean_breakout_from_sideways(
@@ -1714,12 +1827,15 @@ def _is_clean_breakout_from_sideways(
 def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
     """
     Evaluasi status sideways saat ini & transisi terhadap candle sebelumnya secara deterministik:
-    - Begitu fase SIDEWAYS mulai terbentuk, batas kotak 10 candle awal DIKUNCI (`locked_box_low`, `locked_box_high`)
-      sehingga tidak ikut bergeser naik/turun saat harga mulai mencoba menembus.
+    - Begitu fase SIDEWAYS mulai terbentuk (baik dari jendela dini 6 candle maupun utama 10 candle),
+      batas kotak awal DIKUNCI (`locked_box_low`, `locked_box_high`) sehingga tidak ikut bergeser
+      naik/turun saat harga mulai mencoba menembus.
+    - Pintu keluar alami (`ended_natural`) DIKUNCI ketat: selama harga Close M5 masih berada di
+      dalam kotak terkunci, sideways tidak boleh ditutup hanya karena ekor sapuan sesaat.
     - Jika sideways berlangsung sangat lama (>= 18 candle / 1,5 jam) dan harga masih berada di dalam
       kotak tanpa pernah breakout, batas kotak disegarkan ulang agar tetap relevan.
-    - Dilengkapi konfirmasi breakout 1 candle solid / 2 candle tutup di luar kotak terkunci,
-      pengaman anti-kedip pasca breakout, serta keluar alami 2 candle bersih.
+    - Dilengkapi konfirmasi breakout 1 candle solid / 2 candle tutup di luar kotak terkunci serta
+      pengaman anti-kedip pasca breakout.
     """
     win = SIDEWAYS_WINDOW
     n = len(df)
@@ -1736,6 +1852,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             "box_low": float(box["low"].min()) if len(box) else 0.0,
             "box_high": float(box["high"].max()) if len(box) else 0.0,
             "box_locked": False,
+            "box_window": win,
             "sw_bars_count": 0,
             "is_wide": False,
             "prev_is_wide": False,
@@ -1750,6 +1867,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
 
     # Batas kotak terkunci selama fase sideways aktif
     locked_box: tuple[float, float] | None = None
+    locked_box_win = win
     sw_bars_count = 0
 
     # Pengaman pasca-breakout agar sisa candle lama tidak langsung membalikkan status ke SIDEWAYS
@@ -1763,7 +1881,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
     for i in range(start_i, n):
         sub_df = df.iloc[: i + 1]
         curr_bar = sub_df.iloc[-1]
-        raw_sw, raw_reason = is_sideways_m5(sub_df)
+        raw_sw, raw_reason, raw_box_win = _detect_sideways_m5(sub_df)
         active_locked = locked_box if in_sideways else None
         is_bo, bo_reason, curr_bo_dir, curr_bo_level, bo_box_low, bo_box_high = (
             _is_clean_breakout_from_sideways(sub_df, locked_box=active_locked)
@@ -1790,6 +1908,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             in_sideways = False
             clear_streak = 0
             locked_box = None
+            locked_box_win = win
             sw_bars_count = 0
             breakout_note = bo_reason
             breakout_dir = curr_bo_dir
@@ -1801,6 +1920,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             in_sideways = False
             clear_streak = 0
             locked_box = None
+            locked_box_win = win
             sw_bars_count = 0
         else:
             if not in_sideways:
@@ -1808,46 +1928,61 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
                     in_sideways = True
                     last_sw_reason = raw_reason
                     clear_streak = 0
+                    init_box = sub_df.iloc[-raw_box_win:]
                     locked_box = (
-                        float(recent_box["low"].min()),
-                        float(recent_box["high"].max()),
+                        float(init_box["low"].min()),
+                        float(init_box["high"].max()),
                     )
+                    locked_box_win = raw_box_win
                     sw_bars_count = 1
             else:
+                curr_c = float(curr_bar["close"])
+                close_inside_locked = (
+                    locked_box is not None
+                    and (locked_box[0] <= curr_c <= locked_box[1])
+                )
                 if raw_sw:
                     last_sw_reason = raw_reason
                     clear_streak = 0
                     sw_bars_count += 1
+                elif close_inside_locked:
+                    # Opsi 1: selama Close M5 masih di dalam kotak terkunci, sideways tidak boleh tutup alami
+                    clear_streak = 0
+                    sw_bars_count += 1
                 else:
-                    # Keluar alami tanpa candle breakout butuh 2 candle berturut-turut bersih (anti-kedip)
+                    # Keluar alami hanya diizinkan bila Close sudah di luar kotak terkunci & 2 candle berturut-turut bersih
                     clear_streak += 1
                     sw_bars_count += 1
                     if clear_streak >= 2:
                         in_sideways = False
                         clear_streak = 0
                         locked_box = None
+                        locked_box_win = win
                         sw_bars_count = 0
 
                 # Segarkan kotak hanya jika sideways berlangsung lama (>= 18 candle) & harga masih di dalam kotak
                 if in_sideways and locked_box is not None and sw_bars_count >= 18:
-                    curr_c = float(curr_bar["close"])
                     if locked_box[0] <= curr_c <= locked_box[1]:
                         locked_box = (
                             float(recent_box["low"].min()),
                             float(recent_box["high"].max()),
                         )
+                        locked_box_win = win
                         sw_bars_count = 1
 
         if breakout_note:
             box_low, box_high = bo_box_low, bo_box_high
             box_locked = False
+            box_window = locked_box_win
         elif in_sideways and locked_box is not None:
             box_low, box_high = locked_box[0], locked_box[1]
             box_locked = True
+            box_window = locked_box_win
         else:
             box_low = float(recent_box["low"].min())
             box_high = float(recent_box["high"].max())
             box_locked = False
+            box_window = win
 
         state = {
             "sideways": in_sideways,
@@ -1858,6 +1993,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
             "box_low": box_low,
             "box_high": box_high,
             "box_locked": box_locked,
+            "box_window": box_window,
             "sw_bars_count": sw_bars_count if in_sideways else 0,
         }
         prev_state = curr_state
@@ -1892,6 +2028,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
         "box_low": curr_state["box_low"],
         "box_high": curr_state["box_high"],
         "box_locked": curr_state["box_locked"],
+        "box_window": curr_state["box_window"],
         "sw_bars_count": curr_state["sw_bars_count"],
         "is_wide": curr_is_wide,
         "prev_is_wide": prev_is_wide,
@@ -1919,20 +2056,21 @@ def build_sideways_event_signal(sw_info: dict):
     box_low = sw_info["box_low"]
     box_high = sw_info["box_high"]
     box_width = max(0.0, box_high - box_low)
+    box_win = int(sw_info.get("box_window", SIDEWAYS_WINDOW))
 
     if event == "started":
         if sw_info.get("is_wide"):
             title = "⚠️ <b>SIDEWAYS M5 AWAL TERBENTUK (Lebar)</b>"
             detail = (
                 f"Pasar M5 mulai masuk fase sideways lebar ({sw_info['sw_reason']}).\n"
-                f"Area Kotak Terkunci (10 candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+                f"Area Kotak Terkunci ({box_win} candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
                 f"Aksi: Ruang gerak cukup lebar — bot tetap kirim Pre-Alert SAR / Titik SAR ke-1 selama jarak ke dinding kotak masih aman (Pullback EMA 9 &amp; Flag ditahan)."
             )
         else:
             title = "⚠️ <b>SIDEWAYS M5 AWAL TERBENTUK (Sempit)</b>"
             detail = (
                 f"Pasar M5 mulai masuk fase sideways sempit ({sw_info['sw_reason']}).\n"
-                f"Area Kotak Terkunci (10 candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
+                f"Area Kotak Terkunci ({box_win} candle awal): <b>{box_low:.2f} – {box_high:.2f}</b> (lebar {box_width:.2f} poin).\n"
                 f"Aksi: Kotak sempit — bot hening total sampai sideways berakhir / breakout."
             )
         return title, detail
