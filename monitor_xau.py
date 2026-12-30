@@ -1549,11 +1549,13 @@ def calculate_data_driven_entry(
 
 def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
     """
-    Deteksi pasar M5 sideways/choppy pada 2 jendela:
-    - Jendela pendek 6 candle (30 menit): tangkap kotak datar sempit & kocokan EMA 9 lebih awal
-      sebelum 10 candle (50 menit) penuh terkumpul.
-    - Jendela utama 10 candle (50 menit): SAR bolak-balik (termasuk saat ADX melandai / kotak datar),
-      kocokan EMA 21, pita 3 EMA menyatu, rentang sempit, dan ADX lemah.
+    Deteksi pasar M5 sideways/choppy terkalibrasi untuk scalping TP 3 poin (butuh ruang chart ~3,37+ poin):
+    - Jendela dini 6 candle (30 menit) dengan PLAFON ATAS (<= 6,0–6,8 poin): cepat menangkap kotak istirahat
+      maupun basis pembalikan sempit tanpa ikut melar saat ATR tinggi di sesi London/NY.
+    - Dilengkapi pengaman kemajuan arah (stall_ratio = net_move / rentang) agar tren searah yang bersih
+      atau koreksi sehat tidak salah dicap sideways.
+    - Jendela utama 10 candle (50 menit): SAR bolak-balik, kocokan EMA 21, pita 3 EMA menyatu,
+      rentang sempit (berplafon <= 7,2 poin + cek macet arah), dan ADX lemah.
     Return: (is_sideways, reason, box_window_size)
     """
     win = SIDEWAYS_WINDOW
@@ -1579,11 +1581,24 @@ def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
 
     box6_range = float(recent6["high"].max() - recent6["low"].min())
     box10_range = float(recent10["high"].max() - recent10["low"].min())
+    net_move6 = abs(float(recent6["close"].iloc[-1]) - float(recent6["open"].iloc[0]))
+    net_move10 = abs(float(recent10["close"].iloc[-1]) - float(recent10["open"].iloc[0]))
+    stall_ratio6 = net_move6 / max(0.01, box6_range)
+    stall_ratio10 = net_move10 / max(0.01, box10_range)
+
+    # Plafon batas kotak (dikalibrasi ke TP 3 poin agar tidak melar berlebihan saat ATR tinggi >= 5)
+    tight_box6_lim = min(6.0, max(4.2, 1.85 * atr))
+    chop_box6_lim = min(6.8, max(5.2, 2.10 * atr))
+    sar_tight6_lim = min(6.2, max(5.0, 2.00 * atr))
+    tight_box10_lim = min(7.2, max(4.5, 1.90 * atr))
 
     # Metrik jendela pendek 6 candle (30 menit) untuk deteksi dini kotak datar & kocokan EMA 9
     ema9_move_6 = abs(ema9 - float(prev_6["ema9"]))
     ema9_move_3 = abs(ema9 - float(df["ema9"].iloc[-4]))
-    flat_ema9_6 = (ema9_move_6 <= max(1.6, 0.70 * atr)) or (ema9_move_3 <= max(0.95, 0.38 * atr))
+    flat_ema9_6 = (
+        (ema9_move_6 <= min(2.2, max(1.6, 0.65 * atr)))
+        or (ema9_move_3 <= min(1.30, max(1.00, 0.42 * atr)))
+    )
     ema9_sides6 = [1 if c >= e else -1 for c, e in zip(recent6["close"], recent6["ema9"])]
     ema9_flips6 = sum(1 for i in range(1, len(ema9_sides6)) if ema9_sides6[i] != ema9_sides6[i - 1])
     ema9_touches6 = sum(
@@ -1599,12 +1614,11 @@ def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
         1 for i in range(1, short_win)
         if min(highs6[i], highs6[i - 1]) > max(lows6[i], lows6[i - 1])
     )
-    net_move6 = abs(float(recent6["close"].iloc[-1]) - float(recent6["open"].iloc[0]))
 
     adx_prev5 = float(prev_5["adx"]) if not pd.isna(prev_5["adx"]) else adx
     adx_cooling = adx <= (adx_prev5 + 0.5)
 
-    # 1. Cek SAR bolak-balik (whipsaw) — termasuk saat pasar melandai / kotak 30 menit sudah sempit
+    # 1. Cek SAR bolak-balik (whipsaw) — berplafon ketat agar tidak memblokir jeda lebar di sesi ramai
     prior_sar = df["psar_bull"].iloc[-(win + 1):-1].tolist()
     prior_sar_flips = sum(
         1 for i in range(1, len(prior_sar)) if prior_sar[i] != prior_sar[i - 1]
@@ -1615,40 +1629,38 @@ def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
     )
     sar_box_win = (
         short_win
-        if (box6_range <= max(5.5, 2.2 * atr) and box10_range > 1.45 * max(0.01, box6_range))
+        if (box6_range <= sar_tight6_lim and box10_range > 1.45 * max(0.01, box6_range))
         else win
     )
 
     if prior_sar_flips >= 3 or (prior_sar_flips >= 2 and adx < 20.0):
         return True, f"SAR bolak-balik ({prior_sar_flips}x flip dalam 50 menit terakhir)", sar_box_win
     if prior_sar_flips >= 2 and (
-        box6_range <= max(5.5, 2.2 * atr)
-        or (adx < 26.0 and adx_cooling and flat_ema9_6)
+        (box6_range <= sar_tight6_lim and stall_ratio6 <= 0.65)
+        or (adx < 26.0 and adx_cooling and flat_ema9_6 and stall_ratio6 <= 0.60)
     ):
         return (
             True,
             f"SAR bolak-balik saat pasar melandai ({prior_sar_flips}x flip, ADX {adx:.1f}, rentang 30m {box6_range:.2f} poin)",
             sar_box_win,
         )
-    if curr_sar_flips >= 2 and box6_range <= max(5.2, 2.1 * atr) and flat_ema9_6:
+    if curr_sar_flips >= 2 and box6_range <= min(5.8, sar_tight6_lim) and flat_ema9_6 and stall_ratio6 <= 0.60:
         return (
             True,
             f"SAR bolak-balik di kotak sempit ({curr_sar_flips}x flip, rentang 30m {box6_range:.2f} poin)",
             short_win,
         )
 
-    # 2. Deteksi dini kotak datar 6 candle (30 menit) & kocokan EMA 9
+    # 2. Deteksi dini kotak datar 6 candle (30 menit) & kocokan EMA 9 (berplafon <= 6,0–6,8 poin)
     if (
-        box6_range < max(4.2, 1.85 * atr)
+        box6_range < tight_box6_lim
         and flat_ema9_6
+        and has_two_way6
+        and overlap_pairs6 >= 4
+        and stall_ratio6 <= 0.55
         and (
             ema9_flips6 >= 2
-            or (
-                has_two_way6
-                and overlap_pairs6 >= 4
-                and ema9_touches6 >= 3
-                and net_move6 <= 0.60 * max(0.01, box6_range)
-            )
+            or (ema9_touches6 >= 3 and stall_ratio6 <= 0.48)
         )
     ):
         return (
@@ -1659,16 +1671,13 @@ def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
 
     if (
         flat_ema9_6
-        and box6_range <= max(5.8, 2.35 * atr)
+        and box6_range <= chop_box6_lim
         and has_two_way6
         and overlap_pairs6 >= 4
+        and stall_ratio6 <= 0.45
         and (
             ema9_flips6 >= 3
-            or (
-                ema9_flips6 >= 2
-                and ema9_touches6 >= 5
-                and net_move6 <= 0.45 * max(0.01, box6_range)
-            )
+            or (ema9_flips6 >= 2 and ema9_touches6 >= 5)
         )
     ):
         return (
@@ -1689,11 +1698,11 @@ def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
     ema9_21_gap = abs(ema9 - ema21)
     ema_ribbon = max(ema9, ema21, ema50) - min(ema9, ema21, ema50)
 
-    flat_ema21 = ema21_move <= max(1.8, 0.85 * atr)
-    very_flat_ema21 = (ema21_move <= max(1.6, 0.65 * atr)) and (ema21_move_5 <= max(1.0, 0.35 * atr))
-    tight_ema = ema9_21_gap <= max(1.5, 0.50 * atr)
-    very_tight_ema = ema9_21_gap <= max(1.0, 0.28 * atr)
-    tight_ribbon = ema_ribbon <= max(2.2, 0.65 * atr)
+    flat_ema21 = ema21_move <= min(3.2, max(1.8, 0.85 * atr))
+    very_flat_ema21 = (ema21_move <= min(2.6, max(1.6, 0.65 * atr))) and (ema21_move_5 <= min(1.5, max(1.0, 0.35 * atr)))
+    tight_ema = ema9_21_gap <= min(2.2, max(1.5, 0.50 * atr))
+    very_tight_ema = ema9_21_gap <= min(1.4, max(1.0, 0.28 * atr))
+    tight_ribbon = ema_ribbon <= min(3.0, max(2.2, 0.65 * atr))
 
     if side_flips >= 4:
         return True, f"Whipsaw ekstrem EMA 21 ({side_flips}x potong dalam 50 menit)", win
@@ -1713,7 +1722,8 @@ def _detect_sideways_m5(df: pd.DataFrame) -> tuple[bool, str, int]:
         return True, f"3 EMA menyatu & datar (lebar pita {ema_ribbon:.2f} poin)", win
 
     # 4. Cek rentang gerak sempit (pasar mati) pada 10 candle (50 menit) & ADX lemah
-    if box10_range < max(4.5, 2.0 * atr):
+    # Jika rentang > 4,5 poin, pastikan harga memang macet arah (bukan tren lambat searah yang rapi)
+    if box10_range < tight_box10_lim and (box10_range < 4.5 or stall_ratio10 <= 0.60):
         return True, f"Rentang harga 50 menit terlalu sempit ({box10_range:.2f} poin)", win
 
     if adx < 18.0 and flat_ema21 and tight_ema:
@@ -2011,7 +2021,7 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
 
     curr_atr = float(df["atr"].iloc[-1]) if (not pd.isna(df["atr"].iloc[-1]) and df["atr"].iloc[-1] > 0) else 0.0
     prev_atr = float(df["atr"].iloc[-2]) if (n >= 2 and not pd.isna(df["atr"].iloc[-2]) and df["atr"].iloc[-2] > 0) else curr_atr
-    wide_threshold = max(10.0, 2.50 * curr_atr) if curr_atr > 0 else 10.0
+    wide_threshold = min(11.5, max(9.5, 2.30 * curr_atr)) if curr_atr > 0 else 9.5
     curr_is_wide = bool(curr_sw and is_wide_sideways(curr_state["box_low"], curr_state["box_high"], curr_atr))
     prev_box_low = prev_state["box_low"] if prev_state is not None else curr_state["box_low"]
     prev_box_high = prev_state["box_high"] if prev_state is not None else curr_state["box_high"]
@@ -2038,13 +2048,14 @@ def evaluate_sideways_lifecycle(df: pd.DataFrame) -> dict:
 
 def is_wide_sideways(box_low: float, box_high: float, atr: float) -> bool:
     """
-    Bedakan Sideways Lebar vs Sideways Sempit:
-    - Sideways Lebar  : lebar kotak terkunci >= max(10.0, 2.50 * ATR) -> ada ruang untuk flip SAR cepat.
-    - Sideways Sempit : lebar kotak terkunci <  max(10.0, 2.50 * ATR) -> pasar mati, bot hening total.
+    Bedakan Sideways Lebar vs Sideways Sempit (terkalibrasi ke TP 3 poin):
+    - Sideways Lebar  : lebar kotak terkunci >= min(11.5, max(9.5, 2.30 * ATR)) -> ruang cukup untuk flip SAR
+                        (tetap dilindungi jarak aman ke dinding kotak oleh _has_wide_box_room).
+    - Sideways Sempit : lebar kotak terkunci < batas di atas -> ruang terlalu sempit untuk TP 3 poin, bot hening total.
     """
     if box_high <= box_low or atr <= 0:
         return False
-    return (box_high - box_low) >= max(10.0, 2.50 * atr)
+    return (box_high - box_low) >= min(11.5, max(9.5, 2.30 * atr))
 
 
 def build_sideways_event_signal(sw_info: dict):
