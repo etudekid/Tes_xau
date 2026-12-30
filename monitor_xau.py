@@ -3189,6 +3189,7 @@ def main():
             adx_bottom_line = f"ADX(14): {curr['adx']:.1f}"
 
         sw_msg = (
+            f"Status Sideways: {sw_text}\n\n"
             f"{sw_title}\n"
             f"{sw_detail}"
             f"{extra_sig_block}\n\n"
@@ -3197,7 +3198,6 @@ def main():
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"{adx_bottom_line}\n"
-            f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(sw_msg)
@@ -3224,6 +3224,7 @@ def main():
             else ""
         )
         msg = (
+            f"Status Sideways: {sw_text}\n\n"
             f"{title_tagged}\n"
             f"Arah Tren: {trend_display}\n"
             f"{atr_top_line}\n"
@@ -3234,7 +3235,6 @@ def main():
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f}\n"
-            f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
@@ -3268,6 +3268,7 @@ def main():
             trend_dir,
         )
         msg = (
+            f"Status Sideways: {sw_text}\n\n"
             f"{test_title}\n"
             f"{sw_banner}"
             f"Arah Tren: {trend_display}\n"
@@ -3280,7 +3281,6 @@ def main():
             f"SAR Saat Ini: <b>{curr['psar']:.2f}</b> ({sar_pos})\n"
             f"EMA 9 / 21 / 50: {curr['ema9']:.2f} / {curr['ema21']:.2f} / {curr['ema50']:.2f}\n"
             f"ADX(14): {curr['adx']:.1f}\n"
-            f"Status Sideways: {sw_text}\n"
             f"Candle: {candle_range}"
         )
         send_telegram(msg)
