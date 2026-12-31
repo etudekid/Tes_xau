@@ -2823,39 +2823,43 @@ def detect_sar_m5_signal(
     prev1_bull = bool(prev1["psar_bull"])
     prev_flag = None if prev_sideways else _check_flag_setup(df.iloc[:-1])
 
-    # --- 1. PENGAMAN ANTI-TERLAMBAT: SAR BARU RESMI PINDAH (TITIK KE-1) ---
-    if prev1_bull != curr_bull:
-        flip_dir = "buy" if curr_bull else "sell"
-
-        # Cek apakah 1 atau 2 candle sebelumnya sudah mengirim Pre-Alert SAR searah (anti-dobel)
-        _, _, prev1_proj_sar = calculate_psar(df.iloc[:-1], start=0.02, inc=0.02, max_af=0.20)
-        prev1_already_pre = _eval_sar_prealert_bar(
-            df.iloc[:-1],
-            prev1_proj_sar,
-            flip_dir,
-            active_flag=prev_flag,
+    def _bar_actually_prealerted(sub_df: pd.DataFrame, target_dir: str, flag_obj) -> bool:
+        """
+        Cek apakah candle terakhir di `sub_df` benar-benar sempat masuk ke jalur Pre-Alert SAR:
+        - Candle yang merupakan candle FLIP SAR (`psar_bull[-1] != psar_bull[-2]`) tidak pernah
+          menjalankan jalur Pre-Alert SAR (melainkan jalur Titik ke-1), sehingga tidak boleh
+          dianggap sudah mengirim Pre-Alert arah sebaliknya (mencegah gocekan SAR 1–2 candle
+          menelan sinyal balik arah searah tren).
+        """
+        if len(sub_df) < 5:
+            return False
+        if bool(sub_df["psar_bull"].iloc[-1]) != bool(sub_df["psar_bull"].iloc[-2]):
+            return False
+        _, _, sub_next_sar = calculate_psar(sub_df, start=0.02, inc=0.02, max_af=0.20)
+        return _eval_sar_prealert_bar(
+            sub_df,
+            sub_next_sar,
+            target_dir,
+            active_flag=flag_obj,
             sideways=prev_sideways,
             sideways_wide=prev_sideways_wide,
             box_low=box_low,
             box_high=box_high,
             verbose=False,
         )
+
+    # --- 1. PENGAMAN ANTI-TERLAMBAT: SAR BARU RESMI PINDAH (TITIK KE-1) ---
+    if prev1_bull != curr_bull:
+        flip_dir = "buy" if curr_bull else "sell"
+
+        # Cek apakah 1 atau 2 candle sebelumnya benar-benar mengirim Pre-Alert SAR searah (anti-dobel)
+        prev1_already_pre = _bar_actually_prealerted(df.iloc[:-1], flip_dir, prev_flag)
         prev2_already_pre = False
-        if (not prev1_already_pre) and len(df) >= 6:
+        if (not prev1_already_pre) and len(df) >= 7:
             prev2_bull = bool(df["psar_bull"].iloc[-3])
             if prev2_bull == prev1_bull:
                 prev2_flag = None if prev_sideways else _check_flag_setup(df.iloc[:-2])
-                prev2_already_pre = _eval_sar_prealert_bar(
-                    df.iloc[:-2],
-                    float(prev1["psar"]),
-                    flip_dir,
-                    active_flag=prev2_flag,
-                    sideways=prev_sideways,
-                    sideways_wide=prev_sideways_wide,
-                    box_low=box_low,
-                    box_high=box_high,
-                    verbose=False,
-                )
+                prev2_already_pre = _bar_actually_prealerted(df.iloc[:-2], flip_dir, prev2_flag)
 
         if prev1_already_pre or prev2_already_pre:
             return None
@@ -2900,17 +2904,7 @@ def detect_sar_m5_signal(
     if not curr_pre:
         return None
 
-    prev1_already_pre = _eval_sar_prealert_bar(
-        df.iloc[:-1],
-        float(curr["psar"]),
-        target_dir,
-        active_flag=prev_flag,
-        sideways=prev_sideways,
-        sideways_wide=prev_sideways_wide,
-        box_low=box_low,
-        box_high=box_high,
-        verbose=False,
-    )
+    prev1_already_pre = _bar_actually_prealerted(df.iloc[:-1], target_dir, prev_flag)
     if prev1_already_pre:
         print(f"Pre-Alert SAR {target_dir.upper()} ditahan: sudah terkirim di candle sebelumnya.")
         return None
