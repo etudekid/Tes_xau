@@ -24,6 +24,7 @@ TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
 
 SIDEWAYS_WINDOW = 10  # Batas 10 candle M5 (50 menit) untuk filter sideways utama & kotak breakout
 SIDEWAYS_SHORT_WINDOW = 6  # Deteksi dini kotak datar 6 candle M5 (30 menit) agar tidak telat
+BREAKOUT_MARGIN = 0.25  # Toleransi tipis (poin) di luar batas kotak agar breakout cepat & tidak nempel garis
 
 
 # ==================== PENGAMBILAN DATA ====================
@@ -1138,19 +1139,18 @@ def calculate_data_driven_entry(
     sideways_wide = bool(sideways and sw_info.get("is_wide", False))
     box_low = float(sw_info["box_low"])
     box_high = float(sw_info["box_high"])
-    bo_margin = max(0.80, 0.30 * atr)
+    bo_margin = BREAKOUT_MARGIN
     aligned_trend = (signal_direction == trend_dir)
     wall_note = ""
     if sideways_wide and signal_kind in ("sar_prealert", "sar_flip", "sar_flip_dot1"):
-        wall_note = (
-            f" | sideways lebar — waspada atap {box_high:.2f}"
-            if signal_direction == "buy"
-            else f" | sideways lebar — waspada lantai {box_low:.2f}"
-        )
+        if signal_direction == "buy" and close_px <= box_high:
+            wall_note = f" | sideways lebar — waspada atap {box_high:.2f}"
+        elif signal_direction == "sell" and close_px >= box_low:
+            wall_note = f" | sideways lebar — waspada lantai {box_low:.2f}"
 
     # 0. Syarat "Tunggu breakout" HANYA keluar saat SIDEWAYS SEMPIT (sideways lebar tetap beri zona entri SAR)
     if sideways and not (sideways_wide and signal_kind in ("sar_prealert", "sar_flip", "sar_flip_dot1")):
-        bo_margin_2c = max(0.60, 0.22 * atr)
+        bo_margin_2c = BREAKOUT_MARGIN
         box_label = "kotak terkunci" if sw_info.get("box_locked") else "kotak sideways 10 candle"
 
         if signal_kind == "sideways_breakout_prealert":
@@ -1743,13 +1743,14 @@ def _is_clean_breakout_from_sideways(
     locked_box: tuple[float, float] | None = None,
 ):
     """
-    Cek apakah candle terakhir melakukan breakout valid keluar dari kotak sideways:
+    Cek apakah candle terakhir melakukan breakout valid keluar dari kotak sideways (standar cepat):
     - Jika `locked_box` tersedia (fase sideways sedang aktif), acuan breakout DIKUNCI pada
       batas kotak awal `(box_low, box_high)` agar tidak ikut melar mengikuti candle baru.
-    - Dua jalur konfirmasi breakout valid:
-      1. 1 candle solid (body >= 55% rentang) tutup melewati batas kotak + margin `max(0.80, 0.30 * ATR)`.
-      2. 2 candle berturut-turut sama-sama tutup di luar batas kotak terkunci dengan candle ke-2
-         melewati margin `max(0.60, 0.22 * ATR)` dan tetap bertahan/melanjut searah breakout.
+    - Dua jalur konfirmasi breakout valid (ekor/wick saja tetap tidak dihitung breakout):
+      1. 1 candle searah (hijau untuk NAIK / merah untuk TURUN) tutup melewati batas kotak
+         + toleransi tipis `BREAKOUT_MARGIN` (0,25 poin), tanpa syarat rasio badan >= 55%.
+      2. 2 candle berturut-turut sama-sama tutup di luar batas kotak terkunci (menangkap
+         penembusan sangat tipis < 0,25 poin atau candle doji di luar kotak).
     Return: (is_bo, reason, direction, broken_level, box_low, box_high)
     """
     win = SIDEWAYS_WINDOW
@@ -1758,7 +1759,6 @@ def _is_clean_breakout_from_sideways(
 
     curr = df.iloc[-1]
     prev1 = df.iloc[-2]
-    atr = float(curr["atr"]) if (not pd.isna(curr["atr"]) and curr["atr"] > 0) else 1.0
 
     if locked_box is not None:
         box_low, box_high = float(locked_box[0]), float(locked_box[1])
@@ -1773,41 +1773,31 @@ def _is_clean_breakout_from_sideways(
     curr_close = float(curr["close"])
     prev1_close = float(prev1["close"])
 
-    candle_range = float(curr["high"] - curr["low"])
-    body = abs(curr_close - curr_open)
-    body_ratio = (body / candle_range) if candle_range > 0 else 0.0
+    margin = BREAKOUT_MARGIN
 
-    margin_1c = max(0.80, 0.30 * atr)
-    margin_2c = max(0.60, 0.22 * atr)
+    # Jalur 1: 1 candle searah tutup melewati batas kotak + toleransi tipis 0,25 poin
+    if curr_close > curr_open and curr_close >= (box_high + margin):
+        return (
+            True,
+            f"Breakout NAIK tutup tembus {box_tag} ({box_high:.2f})",
+            "buy",
+            box_high,
+            box_low,
+            box_high,
+        )
+    if curr_close < curr_open and curr_close <= (box_low - margin):
+        return (
+            True,
+            f"Breakout TURUN tutup tembus {box_tag} ({box_low:.2f})",
+            "sell",
+            box_low,
+            box_low,
+            box_high,
+        )
 
-    # Jalur 1: 1 candle solid tutup tegas di luar kotak
-    if body_ratio >= 0.55:
-        if curr_close > curr_open and curr_close >= (box_high + margin_1c):
-            return (
-                True,
-                f"Breakout NAIK solid tembus {box_tag} ({box_high:.2f})",
-                "buy",
-                box_high,
-                box_low,
-                box_high,
-            )
-        if curr_close < curr_open and curr_close <= (box_low - margin_1c):
-            return (
-                True,
-                f"Breakout TURUN solid tembus {box_tag} ({box_low:.2f})",
-                "sell",
-                box_low,
-                box_low,
-                box_high,
-            )
-
-    # Jalur 2: 2 candle berturut-turut tutup di luar kotak terkunci (menangkap breakout merangkak / berekor)
+    # Jalur 2: 2 candle berturut-turut tutup di luar kotak terkunci (jika candle ke-1 sangat tipis/doji)
     if locked_box is not None:
-        if (
-            prev1_close > box_high
-            and curr_close >= (box_high + margin_2c)
-            and (curr_close >= curr_open or curr_close >= prev1_close)
-        ):
+        if prev1_close > box_high and curr_close > box_high:
             return (
                 True,
                 f"Breakout NAIK (2 candle tutup di atas {box_tag} {box_high:.2f})",
@@ -1817,11 +1807,7 @@ def _is_clean_breakout_from_sideways(
                 box_high,
             )
 
-        if (
-            prev1_close < box_low
-            and curr_close <= (box_low - margin_2c)
-            and (curr_close <= curr_open or curr_close <= prev1_close)
-        ):
+        if prev1_close < box_low and curr_close < box_low:
             return (
                 True,
                 f"Breakout TURUN (2 candle tutup di bawah {box_tag} {box_low:.2f})",
@@ -2674,12 +2660,18 @@ def _has_wide_box_room(
     """
     Di fase Sideways Lebar, pastikan masih ada ruang gerak yang aman ke dinding kotak berlawanan
     agar tidak memberi sinyal BUY tepat di bawah atap kotak atau SELL tepat di atas lantai kotak.
+    Jika harga Close sudah benar-benar menembus keluar batas kotak searah sinyal (close > atap untuk BUY
+    atau close < lantai untuk SELL), jangan ditahan sebagai mepet dinding kotak.
     """
     if box_high <= box_low or atr <= 0:
         return True
     req_room = max(min_pts, min_atr_mult * atr)
     if direction == "buy":
+        if close_px > box_high:
+            return True
         return (box_high - close_px) >= req_room
+    if close_px < box_low:
+        return True
     return (close_px - box_low) >= req_room
 
 
